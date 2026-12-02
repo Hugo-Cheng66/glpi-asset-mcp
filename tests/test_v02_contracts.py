@@ -1,0 +1,108 @@
+import json
+import unittest
+from datetime import datetime, timedelta, timezone
+
+from glpi_asset_mcp.config import Settings
+from glpi_asset_mcp.glpi_client import parse_content_range, parse_retry_after
+from glpi_asset_mcp.meta import (
+    META_FIELDS,
+    build_cache_state_and_meta,
+    build_upstream_meta,
+    enforce_response_budget,
+    make_error_response,
+)
+from glpi_asset_mcp.server import McpServer
+
+
+class V02ContractTests(unittest.TestCase):
+    def test_meta_4_states(self) -> None:
+        now = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+
+        # 1. initializing
+        state, meta = build_cache_state_and_meta(None, now=now)
+        self.assertEqual("initializing", state)
+        self.assertTrue(meta["stale"])
+        self.assertEqual("none", meta["source"])
+        self.assertEqual({}, meta["entity_coverage"])
+        for f in META_FIELDS:
+            self.assertIn(f, meta)
+
+        # 2. ok
+        epoch_ok = {
+            "last_completed_at": now - timedelta(seconds=120),
+            "source_watermark": now - timedelta(seconds=180),
+            "entities_ok": 5,
+            "entities_total": 5,
+        }
+        state, meta = build_cache_state_and_meta(epoch_ok, stale_lag_seconds=3600, upstream_ok=True, now=now)
+        self.assertEqual("ok", state)
+        self.assertFalse(meta["stale"])
+        self.assertEqual("cache", meta["source"])
+        self.assertEqual(120, meta["lag_seconds"])
+        self.assertIsNone(meta["warning"])
+
+        # 3. partial (upstream unreachable -> stale=true)
+        state, meta = build_cache_state_and_meta(
+            epoch_ok, stale_lag_seconds=3600, upstream_ok=False, upstream_reason="connection refused", now=now
+        )
+        self.assertEqual("partial", state)
+        self.assertTrue(meta["stale"])
+        self.assertIn("unreachable", meta["warning"])
+
+        # 4. partial (lag exceeded)
+        epoch_old = {
+            "last_completed_at": now - timedelta(seconds=5000),
+            "source_watermark": now - timedelta(seconds=5200),
+            "entities_ok": 5,
+            "entities_total": 5,
+        }
+        state, meta = build_cache_state_and_meta(epoch_old, stale_lag_seconds=3600, upstream_ok=True, now=now)
+        self.assertEqual("partial", state)
+        self.assertTrue(meta["stale"])
+        self.assertEqual(5000, meta["lag_seconds"])
+
+    def test_upstream_meta_normal_and_degraded(self) -> None:
+        m_ok = build_upstream_meta(ok=True)
+        self.assertEqual("glpi", m_ok["source"])
+        self.assertFalse(m_ok["stale"])
+        self.assertEqual(0, m_ok["lag_seconds"])
+
+        m_err = build_upstream_meta(ok=False)
+        err_resp = make_error_response(code="upstream_unavailable", message="GLPI down", meta=m_err)
+        self.assertFalse(err_resp["ok"])
+        self.assertEqual("upstream_unavailable", err_resp["error"]["code"])
+        self.assertEqual("glpi", err_resp["meta"]["source"])
+        self.assertTrue(err_resp["meta"]["stale"])
+        self.assertIsNone(err_resp["meta"]["lag_seconds"])
+        self.assertTrue(bool(err_resp["meta"]["warning"]))
+
+    def test_20kb_budget_enforced(self) -> None:
+        big = {
+            "ok": True,
+            "state": "ok",
+            "total_matches": 500,
+            "returned": 500,
+            "items": [{"id": i, "name": f"srv-{i:04d}", "blob": "x" * 200} for i in range(500)],
+            "meta": build_upstream_meta(ok=True),
+        }
+        capped = enforce_response_budget(big, max_bytes=20480)
+        size = len(json.dumps(capped, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        self.assertLessEqual(size, 20480)
+        self.assertTrue(capped["truncated"])
+        self.assertLess(capped["returned"], 500)
+
+    def test_content_range_and_retry_after(self) -> None:
+        self.assertEqual((0, 199, 1862), parse_content_range({"Content-Range": "0-199/1862"}))
+        self.assertIsNone(parse_content_range({}))
+        self.assertEqual(45.0, parse_retry_after("45"))
+        self.assertIsNone(parse_retry_after(""))
+
+    def test_glpi_raw_get_quarantined_by_default(self) -> None:
+        srv = McpServer(Settings.from_env())
+        self.assertNotIn("glpi_raw_get", srv.handlers)
+        with self.assertRaises(PermissionError):
+            srv.glpi_raw_get({"itemtype": "User", "id": 1})
+
+
+if __name__ == "__main__":
+    unittest.main()

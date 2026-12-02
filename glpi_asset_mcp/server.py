@@ -24,8 +24,10 @@ from .reports import cleanup_expired_reports, expand_items, generate_custom_repo
 
 SERVER_INFO = {
     "name": "glpi-asset-mcp",
-    "version": "0.1.0",
+    "version": "0.2.0",
 }
+
+ALLOWED_RAW_ITEMTYPES = frozenset({"Computer", "NetworkEquipment", "Software", "Agent"})
 
 
 TOOLS = [
@@ -290,8 +292,8 @@ TOOLS.extend([
 
 
 class McpServer:
-    def __init__(self) -> None:
-        self.settings = Settings.from_env()
+    def __init__(self, settings: Settings | None = None) -> None:
+        self.settings = settings or Settings.from_env()
         cleanup_expired_reports(self.settings.reports_dir)
         self.handlers: dict[str, Callable[[dict[str, Any]], Any]] = {
             "asset_search": self.asset_search,
@@ -305,7 +307,6 @@ class McpServer:
             "custom_asset_report": self.custom_asset_report,
             "agent_health_check": self.agent_health_check,
             "glpi_agent_list": self.glpi_agent_list,
-            "glpi_raw_get": self.glpi_raw_get,
             "asset_inventory_query": self.asset_inventory_query,
             "asset_full_details": self.asset_full_details,
             "software_inventory_query": self.software_inventory_query,
@@ -313,6 +314,8 @@ class McpServer:
             "network_device_report": self.network_device_report,
             "asset_field_catalog": self.asset_field_catalog,
         }
+        if self.settings.enable_legacy_raw:
+            self.handlers["glpi_raw_get"] = self.glpi_raw_get
 
     def handle(self, message: dict[str, Any]) -> dict[str, Any] | None:
         method = message.get("method")
@@ -580,8 +583,8 @@ class McpServer:
                 if version_query in str(agent["agent_version"]).casefold()
             ]
         total = len(agents)
-        agents = agents[:int(args.get("limit", 100))]
         counts = {status: sum(agent["status"] == status for agent in agents) for status in ("active", "stale", "unknown")}
+        agents = agents[:int(args.get("limit", 100))]
         lines = [
             "# GLPI Agent list",
             "",
@@ -607,7 +610,11 @@ class McpServer:
         }
 
     def glpi_raw_get(self, args: dict[str, Any]) -> dict[str, Any]:
-        itemtype = str(args["itemtype"])
+        if not self.settings.enable_legacy_raw:
+            raise PermissionError("glpi_raw_get is disabled; set GLPI_ENABLE_LEGACY_RAW=true to enable")
+        itemtype = str(args["itemtype"]).strip()
+        if itemtype not in ALLOWED_RAW_ITEMTYPES:
+            raise ValueError(f"Unsupported itemtype '{itemtype}'; allowed: {', '.join(sorted(ALLOWED_RAW_ITEMTYPES))}")
         with GlpiClient(self.settings) as client:
             response = client._request("GET", f"/{itemtype}/{int(args['id'])}", params={"expand_dropdowns": "true"})
         return response.data

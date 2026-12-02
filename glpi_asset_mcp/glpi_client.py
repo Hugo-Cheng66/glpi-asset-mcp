@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 import base64
+import email.utils
 import json
+import re
+import socket
+import ssl
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -16,6 +21,7 @@ ASSET_TYPES = {
     "computer": "Computer",
     "linux": "Computer",
     "windows": "Computer",
+    "esxi": "Computer",
     "network_device": "NetworkEquipment",
     "network": "NetworkEquipment",
 }
@@ -42,11 +48,63 @@ DEFAULT_AGENT_VERSION_FIELDS = [
     "agent.version",
 ]
 
+CONTENT_RANGE_RE = re.compile(r"^\s*(\d+)\s*-\s*(\d+)\s*/\s*(\d+)\s*$")
+
+
+class GlpiError(RuntimeError):
+    """Typed upstream GLPI error for clean 7-class error mapping and 429/5xx separation."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "upstream_error",
+        http_status: int | None = None,
+        retry_after_seconds: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.http_status = http_status
+        self.retry_after_seconds = retry_after_seconds
+
+
+def parse_retry_after(value: str | None) -> float | None:
+    """Parse HTTP Retry-After header (integer seconds or HTTP-date)."""
+    if not value:
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        secs = float(text)
+        return max(0.0, secs)
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds()
+        return max(0.0, delta)
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_content_range(headers: dict[str, str]) -> tuple[int, int, int] | None:
+    """Parse GLPI Content-Range header (e.g. '0-199/1862') into (start, end, total)."""
+    for key, val in headers.items():
+        if key.lower() == "content-range":
+            m = CONTENT_RANGE_RE.match(val or "")
+            if m:
+                return int(m.group(1)), int(m.group(2)), int(m.group(3))
+    return None
+
 
 @dataclass
 class GlpiResponse:
     data: Any
     headers: dict[str, str]
+    status: int = 200
 
 
 class GlpiClient:
@@ -54,6 +112,17 @@ class GlpiClient:
         settings.validate()
         self.settings = settings
         self._session_token: str | None = None
+        self._ssl_context = self._build_ssl_context()
+
+    def _build_ssl_context(self) -> ssl.SSLContext:
+        if not self.settings.verify_ssl:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            return ctx
+        if self.settings.ca_bundle:
+            return ssl.create_default_context(cafile=self.settings.ca_bundle)
+        return ssl.create_default_context()
 
     def __enter__(self) -> "GlpiClient":
         self.init_session()
@@ -74,9 +143,9 @@ class GlpiClient:
             headers["Authorization"] = "Basic " + base64.b64encode(raw).decode("ascii")
 
         response = self._request("GET", "/initSession", headers=headers, include_session=False)
-        token = response.data.get("session_token")
+        token = response.data.get("session_token") if isinstance(response.data, dict) else None
         if not token:
-            raise RuntimeError("GLPI did not return session_token")
+            raise GlpiError("GLPI did not return session_token", code="upstream_auth_failed")
         self._session_token = token
         return token
 
@@ -85,8 +154,80 @@ class GlpiClient:
             return
         try:
             self._request("GET", "/killSession")
+        except Exception:
+            pass
         finally:
             self._session_token = None
+
+    def probe_upstream(self, *, timeout: float = 3.0) -> tuple[bool, str | None]:
+        """Lightweight liveness check against GLPI REST API (fast fail on DNS/TCP/5xx)."""
+        prev_timeout = self.settings.request_timeout_seconds
+        try:
+            # Prefer /status or /initSession with short timeout
+            base = self._api_base()
+            url = base + "/status"
+            headers = self._base_headers(include_session=False)
+            req = urllib.request.Request(url, headers=headers, method="GET")
+            try:
+                with urllib.request.urlopen(req, timeout=timeout, context=self._ssl_context) as resp:
+                    if resp.status < 500:
+                        return True, None
+                    return False, f"HTTP {resp.status}"
+            except urllib.error.HTTPError as exc:
+                # 400/401/403/404 on /status still proves GLPI HTTP endpoint is alive unless 5xx
+                if exc.code < 500:
+                    return True, None
+                return False, f"HTTP {exc.code}"
+        except socket.gaierror as exc:
+            return False, f"DNS resolution failed: {exc}"
+        except urllib.error.URLError as exc:
+            return False, f"unreachable: {exc.reason}"
+        except TimeoutError:
+            return False, f"timeout after {timeout}s"
+        except Exception as exc:
+            return False, str(exc)
+        finally:
+            _ = prev_timeout
+
+    def list_itemtype_page(
+        self,
+        itemtype: str,
+        *,
+        limit: int = 200,
+        offset: int = 0,
+        include_deleted: bool = False,
+        options: dict[str, str] | None = None,
+    ) -> tuple[list[dict[str, Any]], int | None]:
+        """Fetch one page and parse total count from Content-Range when provided."""
+        limit = max(1, min(limit, 500))
+        offset = max(0, offset)
+        end = offset + limit - 1
+        params: dict[str, str] = {
+            "range": f"{offset}-{end}",
+            "is_deleted": "1" if include_deleted else "0",
+            "expand_dropdowns": "true",
+        }
+        if options:
+            params.update({key: str(value) for key, value in options.items()})
+        response = self._request("GET", f"/{itemtype}", params=params)
+        cr = parse_content_range(response.headers)
+        total = cr[2] if cr else None
+        if isinstance(response.data, list):
+            return response.data, total
+        if isinstance(response.data, dict) and isinstance(response.data.get("data"), list):
+            return response.data["data"], total
+        return [], total
+
+    def count_itemtype(self, itemtype: str) -> int | None:
+        """Query exact total via range=0-0 and Content-Range header (1 HTTP request)."""
+        items, total = self.list_itemtype_page(itemtype, limit=1, offset=0)
+        if total is not None:
+            return total
+        return len(items)
+
+    def list_agents(self, *, offset: int = 0, limit: int = 200) -> tuple[list[dict[str, Any]], int | None]:
+        """Fetch GLPI 12 native /Agent records."""
+        return self.list_itemtype_page("Agent", limit=limit, offset=offset, include_deleted=False)
 
     def list_items(
         self,
@@ -97,21 +238,14 @@ class GlpiClient:
         include_deleted: bool = False,
     ) -> list[dict[str, Any]]:
         itemtype = resolve_asset_type(asset_type)
-        limit = max(1, min(limit, 500))
-        offset = max(0, offset)
-        end = offset + limit - 1
-        params = {
-            "range": f"{offset}-{end}",
-            "is_deleted": "1" if include_deleted else "0",
-            "expand_dropdowns": "true",
-            "with_networkports": "true",
-        }
-        response = self._request("GET", f"/{itemtype}", params=params)
-        if isinstance(response.data, list):
-            return response.data
-        if isinstance(response.data, dict) and "data" in response.data:
-            return response.data["data"]
-        return []
+        items, _ = self.list_itemtype_page(
+            itemtype,
+            limit=limit,
+            offset=offset,
+            include_deleted=include_deleted,
+            options={"with_networkports": "true"},
+        )
+        return items
 
     def list_itemtype(
         self,
@@ -122,30 +256,23 @@ class GlpiClient:
         include_deleted: bool = False,
         options: dict[str, str] | None = None,
     ) -> list[dict[str, Any]]:
-        limit = max(1, min(limit, 500))
-        offset = max(0, offset)
-        end = offset + limit - 1
-        params = {
-            "range": f"{offset}-{end}",
-            "is_deleted": "1" if include_deleted else "0",
-            "expand_dropdowns": "true",
-            "with_networkports": "true",
-            "with_infocoms": "true",
-        }
+        merged_opts = {"with_networkports": "true", "with_infocoms": "true"}
         if options:
-            params.update({key: str(value) for key, value in options.items()})
-        response = self._request("GET", f"/{itemtype}", params=params)
-        if isinstance(response.data, list):
-            return response.data
-        if isinstance(response.data, dict) and "data" in response.data:
-            return response.data["data"]
-        return []
+            merged_opts.update({k: str(v) for k, v in options.items()})
+        items, _ = self.list_itemtype_page(
+            itemtype,
+            limit=limit,
+            offset=offset,
+            include_deleted=include_deleted,
+            options=merged_opts,
+        )
+        return items
 
     def iter_items(
         self,
         asset_type: str,
         *,
-        max_items: int = 3000,
+        max_items: int = 300,
         page_size: int = 100,
     ) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
@@ -160,13 +287,15 @@ class GlpiClient:
             if len(batch) < page_size:
                 break
             offset += len(batch)
+            if self.settings.upstream_throttle_sleep_seconds > 0:
+                time.sleep(self.settings.upstream_throttle_sleep_seconds)
         return items
 
     def iter_itemtype(
         self,
         itemtype: str,
         *,
-        max_items: int = 3000,
+        max_items: int = 300,
         page_size: int = 100,
         include_deleted: bool = False,
         options: dict[str, str] | None = None,
@@ -189,6 +318,8 @@ class GlpiClient:
             if len(batch) < page_size:
                 break
             offset += len(batch)
+            if self.settings.upstream_throttle_sleep_seconds > 0:
+                time.sleep(self.settings.upstream_throttle_sleep_seconds)
         return items
 
     def get_itemtype(self, itemtype: str, item_id: int, *, options: dict[str, str] | None = None) -> dict[str, Any]:
@@ -201,7 +332,7 @@ class GlpiClient:
             params.update({key: str(value) for key, value in options.items()})
         response = self._request("GET", f"/{itemtype}/{item_id}", params=params)
         if not isinstance(response.data, dict):
-            raise RuntimeError(f"Unexpected GLPI response for {itemtype}/{item_id}")
+            raise GlpiError(f"Unexpected GLPI response for {itemtype}/{item_id}", code="upstream_error")
         return response.data
 
     def get_item(self, asset_type: str, item_id: int, *, include_softwares: bool = False) -> dict[str, Any]:
@@ -215,7 +346,7 @@ class GlpiClient:
             params["with_softwares"] = "true"
         response = self._request("GET", f"/{itemtype}/{item_id}", params=params)
         if not isinstance(response.data, dict):
-            raise RuntimeError(f"Unexpected GLPI response for {itemtype}/{item_id}")
+            raise GlpiError(f"Unexpected GLPI response for {itemtype}/{item_id}", code="upstream_error")
         return response.data
 
     def get_complete_item(self, asset_type: str, item_id: int) -> dict[str, Any]:
@@ -230,23 +361,26 @@ class GlpiClient:
         }
         response = self._request("GET", f"/{itemtype}/{item_id}", params=params)
         if not isinstance(response.data, dict):
-            raise RuntimeError(f"Unexpected GLPI response for {itemtype}/{item_id}")
+            raise GlpiError(f"Unexpected GLPI response for {itemtype}/{item_id}", code="upstream_error")
         return response.data
 
-    def complete_inventory(self, asset_type: str, *, max_items: int = 3000) -> list[dict[str, Any]]:
+    def complete_inventory(self, asset_type: str, *, max_items: int = 300) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
-        for item in self.iter_items(asset_type, max_items=max_items):
+        capped = min(max(1, max_items), 300)
+        for item in self.iter_items(asset_type, max_items=capped):
             item_id = item.get("id")
             if not item_id:
                 continue
             detail = self.get_complete_item(asset_type, int(item_id))
             results.append({**item, **detail})
+            if self.settings.upstream_throttle_sleep_seconds > 0:
+                time.sleep(self.settings.upstream_throttle_sleep_seconds)
         return results
 
-    def windows_software_inventory(self, *, max_computers: int = 3000) -> dict[str, Any]:
+    def windows_software_inventory(self, *, max_computers: int = 300) -> dict[str, Any]:
         rows: list[dict[str, Any]] = []
         windows_computers: list[dict[str, Any]] = []
-        computers = self.iter_items("computer", max_items=max_computers)
+        computers = self.iter_items("computer", max_items=min(max(1, max_computers), 300))
 
         for computer in computers:
             computer_id = computer.get("id")
@@ -254,6 +388,8 @@ class GlpiClient:
                 continue
             detail = self.get_item("computer", int(computer_id), include_softwares=True)
             merged = {**computer, **detail}
+            if self.settings.upstream_throttle_sleep_seconds > 0:
+                time.sleep(self.settings.upstream_throttle_sleep_seconds)
             if not is_windows_computer(merged):
                 continue
 
@@ -266,15 +402,17 @@ class GlpiClient:
             "rows": rows,
         }
 
-    def software_inventory(self, *, max_computers: int = 3000, os_family: str | None = None) -> dict[str, Any]:
+    def software_inventory(self, *, max_computers: int = 300, os_family: str | None = None) -> dict[str, Any]:
         rows: list[dict[str, Any]] = []
         computers: list[dict[str, Any]] = []
-        for computer in self.iter_items("computer", max_items=max_computers):
+        for computer in self.iter_items("computer", max_items=min(max(1, max_computers), 300)):
             computer_id = computer.get("id")
             if not computer_id:
                 continue
             detail = self.get_item("computer", int(computer_id), include_softwares=True)
             merged = {**computer, **detail}
+            if self.settings.upstream_throttle_sleep_seconds > 0:
+                time.sleep(self.settings.upstream_throttle_sleep_seconds)
             family = detect_os_family(merged)
             if os_family and family != os_family:
                 continue
@@ -291,7 +429,7 @@ class GlpiClient:
         *,
         itemtype: str = "Computer",
         stale_days: int = 30,
-        max_items: int = 3000,
+        max_items: int = 300,
         date_fields: list[str] | None = None,
         include_ok: bool = False,
     ) -> dict[str, Any]:
@@ -303,7 +441,7 @@ class GlpiClient:
         fields = date_fields or DEFAULT_AGENT_DATE_FIELDS
         items = self.iter_itemtype(
             itemtype,
-            max_items=max_items,
+            max_items=min(max(1, max_items), 300),
             options={"with_networkports": "true", "with_infocoms": "true"},
         )
 
@@ -359,14 +497,18 @@ class GlpiClient:
         limit: int = 50,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
-        # GLPI search criteria field IDs differ between deployments. For a reliable MVP,
-        # fetch a bounded list through the REST item endpoint and do local filtering.
         items = self.list_items(asset_type, limit=limit, offset=offset)
         if not query:
             return items
 
         needle = query.casefold()
         return [item for item in items if needle in _asset_search_blob(item)]
+
+    def _api_base(self) -> str:
+        base = self.settings.glpi_base_url.rstrip("/")
+        if not base.endswith("/apirest.php"):
+            base = base + "/apirest.php"
+        return base
 
     def _request(
         self,
@@ -378,11 +520,7 @@ class GlpiClient:
         body: dict[str, Any] | None = None,
         include_session: bool = True,
     ) -> GlpiResponse:
-        base = self.settings.glpi_base_url
-        if not base.endswith("/apirest.php"):
-            base = base.rstrip("/") + "/apirest.php"
-
-        url = base + path
+        url = self._api_base() + path
         if params:
             url += "?" + urllib.parse.urlencode(params)
 
@@ -397,15 +535,73 @@ class GlpiClient:
 
         request = urllib.request.Request(url, data=data, headers=request_headers, method=method)
         try:
-            with urllib.request.urlopen(request, timeout=self.settings.request_timeout_seconds) as response:
+            with urllib.request.urlopen(
+                request,
+                timeout=self.settings.request_timeout_seconds,
+                context=self._ssl_context,
+            ) as response:
                 raw = response.read().decode("utf-8")
                 parsed = json.loads(raw) if raw else {}
-                return GlpiResponse(parsed, dict(response.headers.items()))
+                return GlpiResponse(parsed, dict(response.headers.items()), status=response.status)
         except urllib.error.HTTPError as exc:
-            message = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"GLPI HTTP {exc.code}: {message}") from exc
+            message = exc.read().decode("utf-8", errors="replace")[:500]
+            retry_after = parse_retry_after(exc.headers.get("Retry-After") if exc.headers else None)
+            if exc.code == 429:
+                raise GlpiError(
+                    f"GLPI HTTP 429 rate limited: {message}",
+                    code="upstream_rate_limited",
+                    http_status=429,
+                    retry_after_seconds=retry_after,
+                ) from exc
+            if exc.code in (401, 403):
+                raise GlpiError(
+                    f"GLPI HTTP {exc.code} auth failed: {message}",
+                    code="upstream_auth_failed",
+                    http_status=exc.code,
+                ) from exc
+            if exc.code == 404:
+                raise GlpiError(
+                    f"GLPI HTTP 404 not found: {message}",
+                    code="not_found",
+                    http_status=404,
+                ) from exc
+            if exc.code >= 500:
+                raise GlpiError(
+                    f"GLPI HTTP {exc.code} server error: {message}",
+                    code="upstream_unavailable",
+                    http_status=exc.code,
+                ) from exc
+            raise GlpiError(
+                f"GLPI HTTP {exc.code}: {message}",
+                code="upstream_error",
+                http_status=exc.code,
+            ) from exc
+        except socket.gaierror as exc:
+            raise GlpiError(
+                f"Cannot resolve GLPI host: {exc}",
+                code="upstream_unavailable",
+            ) from exc
+        except TimeoutError as exc:
+            raise GlpiError(
+                f"GLPI request timed out after {self.settings.request_timeout_seconds}s",
+                code="upstream_timeout",
+            ) from exc
         except urllib.error.URLError as exc:
-            raise RuntimeError(f"Cannot reach GLPI API: {exc.reason}") from exc
+            reason = exc.reason
+            if isinstance(reason, socket.gaierror):
+                raise GlpiError(
+                    f"Cannot resolve GLPI host: {reason}",
+                    code="upstream_unavailable",
+                ) from exc
+            if isinstance(reason, (TimeoutError, socket.timeout)):
+                raise GlpiError(
+                    f"GLPI request timed out: {reason}",
+                    code="upstream_timeout",
+                ) from exc
+            raise GlpiError(
+                f"Cannot reach GLPI API: {reason}",
+                code="upstream_unavailable",
+            ) from exc
 
     def _base_headers(self, *, include_session: bool) -> dict[str, str]:
         headers = {
@@ -444,10 +640,23 @@ def is_windows_computer(item: dict[str, Any]) -> bool:
 
 
 def detect_os_family(item: dict[str, Any]) -> str:
-    blob = _recursive_text(item).casefold()
+    direct = item.get("os_family")
+    if isinstance(direct, str) and direct.strip().lower() in ("windows", "linux", "esxi", "unknown"):
+        return direct.strip().lower()
+    os_text = _value_to_text(
+        item.get("operating_system")
+        or item.get("operatingsystems_id")
+        or item.get("operating_system_name")
+    ).casefold()
+    blob = os_text or _recursive_text(item).casefold()
+    if "esxi" in blob or "vmware esx" in blob:
+        return "esxi"
     if "windows" in blob or "microsoft" in blob:
         return "windows"
-    linux_markers = ("linux", "ubuntu", "debian", "red hat", "rhel", "centos", "rocky", "alma", "suse")
+    linux_markers = (
+        "linux", "ubuntu", "debian", "red hat", "rhel", "centos",
+        "rocky", "alma", "suse", "oracle", "fedora", "kylin", "euler", "anolis",
+    )
     if any(marker in blob for marker in linux_markers):
         return "linux"
     return "unknown"
@@ -473,10 +682,28 @@ def normalize_asset(item: dict[str, Any], asset_type: str = "computer", *, inclu
         "serial": item.get("serial", ""),
         "asset_tag": item.get("otherserial", ""),
         "uuid": item.get("uuid", ""),
-        "location": _value_to_text(item.get("locations_id")),
-        "status": _value_to_text(item.get("states_id")),
-        "manufacturer": _value_to_text(item.get("manufacturers_id")),
-        "model": _value_to_text(item.get("computermodels_id") or item.get("networkequipmentmodels_id")),
+        "location": _value_to_text(item.get("locations_id") or item.get("location")),
+        "status": _value_to_text(item.get("states_id") or item.get("status")),
+        "manufacturer": _value_to_text(item.get("manufacturers_id") or item.get("manufacturer")),
+        "model": _value_to_text(
+            item.get("computermodels_id")
+            or item.get("networkequipmentmodels_id")
+            or item.get("model")
+        ),
+        "agent_version": _value_to_text(item.get("agent_version") or ""),
+        "last_inventory_update": _value_to_text(item.get("last_inventory_update") or ""),
+        "owner": _value_to_text(
+            item.get("owner")
+            or item.get("users_id_tech")
+            or item.get("users_id")
+            or item.get("contact")
+        ),
+        "owner_group": _value_to_text(
+            item.get("owner_group")
+            or item.get("groups_id_tech")
+            or item.get("groups_id")
+        ),
+        "owner_email": _value_to_text(item.get("owner_email") or ""),
         "updated": item.get("date_mod", ""),
         "networks": extract_network_rows(item),
         "storage": extract_storage_rows(item),
@@ -496,24 +723,50 @@ def extract_network_rows(item: dict[str, Any]) -> list[dict[str, Any]]:
             path_text = " ".join(path).casefold()
             keys = {str(key).casefold() for key in value}
             networkish = any(marker in path_text for marker in ("network", "ethernet", "wifi", "ipaddress"))
-            networkish = networkish or bool(keys & {"mac", "ip", "ipaddress", "ip_address"})
+            networkish = networkish or bool(keys & {"mac", "ip", "ipaddress", "ip_address", "ips"})
             if networkish:
-                ip = _first_value(value, "ip", "ipaddress", "ip_address", "name") if "ip" in path_text else _first_value(value, "ip", "ipaddress", "ip_address")
+                ips_list = value.get("ips")
                 mac = _first_value(value, "mac", "mac_address")
                 name = _first_value(value, "name", "ifname", "port", "logical_number")
-                if ip or mac:
-                    key = (name, ip, mac)
-                    if key not in seen:
-                        seen.add(key)
-                        rows.append({
-                            "name": name,
-                            "ip": ip,
-                            "mac": mac,
-                            "type": _first_value(value, "instantiation_type", "type"),
-                            "speed": _first_value(value, "speed"),
-                            "vlan": _first_value(value, "vlan", "vlans_id"),
-                        })
+                port_type = _first_value(value, "instantiation_type", "type")
+                speed = _first_value(value, "speed")
+                vlan = _first_value(value, "vlan", "vlans_id")
+                if isinstance(ips_list, list) and ips_list:
+                    for raw_ip in ips_list:
+                        ip = _value_to_text(raw_ip)
+                        if ip or mac:
+                            key = (name, ip, mac)
+                            if key not in seen:
+                                seen.add(key)
+                                rows.append({
+                                    "name": name,
+                                    "ip": ip,
+                                    "mac": mac,
+                                    "type": port_type,
+                                    "speed": speed,
+                                    "vlan": vlan,
+                                })
+                else:
+                    ip = (
+                        _first_value(value, "ip", "ipaddress", "ip_address", "name")
+                        if "ip" in path_text
+                        else _first_value(value, "ip", "ipaddress", "ip_address")
+                    )
+                    if ip or mac:
+                        key = (name, ip, mac)
+                        if key not in seen:
+                            seen.add(key)
+                            rows.append({
+                                "name": name,
+                                "ip": ip,
+                                "mac": mac,
+                                "type": port_type,
+                                "speed": speed,
+                                "vlan": vlan,
+                            })
             for key, child in value.items():
+                if key == "ips":
+                    continue
                 visit(child, (*path, str(key)))
         elif isinstance(value, list):
             for child in value:
@@ -533,19 +786,19 @@ def extract_storage_rows(item: dict[str, Any]) -> list[dict[str, Any]]:
             storageish = any(marker in path_text for marker in ("disk", "harddrive", "volume", "filesystem", "storage"))
             if storageish:
                 name = _first_value(value, "name", "designation", "device", "mountpoint", "mount_point")
-                total = _first_value(value, "totalsize", "total_size", "capacity", "size")
-                free = _first_value(value, "freesize", "free_size", "free")
+                total = _first_value(value, "totalsize", "total_size", "total_mb", "capacity", "size")
+                free = _first_value(value, "freesize", "free_size", "free_mb", "free")
                 if name or total or free:
                     key = (name, total, free)
                     if key not in seen:
                         seen.add(key)
                         rows.append({
                             "name": name,
-                            "type": _first_value(value, "type", "interfacetypes_id", "filesystems_id"),
+                            "type": _first_value(value, "type", "interfacetypes_id", "filesystems_id", "fs_type"),
                             "total": total,
                             "free": free,
                             "mount": _first_value(value, "mountpoint", "mount_point"),
-                            "filesystem": _first_value(value, "filesystem", "filesystems_id"),
+                            "filesystem": _first_value(value, "filesystem", "filesystems_id", "fs_type"),
                             "serial": _first_value(value, "serial"),
                         })
             for key, child in value.items():
@@ -587,12 +840,13 @@ def extract_software_rows(computer: dict[str, Any]) -> list[dict[str, Any]]:
             candidate,
             "Discovery model",
             "discovery_model",
+            "vendor",
             "discoverymodels_id",
             "inventorymodels_id",
             "model",
             "source",
         )
-        updated = _first_value(candidate, "Updated", "date_mod", "updated", "date_update", "date_creation")
+        updated = _first_value(candidate, "Updated", "date_mod", "updated", "date_update", "date_creation", "install_date")
 
         if not display_name:
             continue
@@ -653,7 +907,10 @@ def _value_to_text(value: Any) -> str:
         return ""
     if isinstance(value, list):
         return ", ".join(_value_to_text(item) for item in value if _value_to_text(item))
-    return str(value)
+    text = str(value)
+    if text == "NULL":
+        return ""
+    return text
 
 
 def _recursive_text(value: Any) -> str:
@@ -677,7 +934,7 @@ def _recursive_text(value: Any) -> str:
 def find_first_date_value(item: dict[str, Any], fields: list[str]) -> tuple[str | None, str | None]:
     for field in fields:
         direct = _get_path(item, field)
-        if direct not in (None, ""):
+        if direct not in (None, "", "NULL"):
             return _value_to_text(direct), field
 
     lowered_fields = {field.casefold() for field in fields}
@@ -691,7 +948,7 @@ def find_first_date_value(item: dict[str, Any], fields: list[str]) -> tuple[str 
             for key, child in value.items():
                 key_text = str(key)
                 full_path = f"{path}.{key_text}" if path else key_text
-                if key_text.casefold() in lowered_fields and child not in (None, ""):
+                if key_text.casefold() in lowered_fields and child not in (None, "", "NULL"):
                     found = (_value_to_text(child), full_path)
                     return
                 visit(child, full_path)
@@ -704,9 +961,11 @@ def find_first_date_value(item: dict[str, Any], fields: list[str]) -> tuple[str 
 
 
 def parse_glpi_datetime(value: str | None) -> datetime | None:
-    if not value:
+    if not value or value == "NULL":
         return None
     text = value.strip()
+    if not text or text.startswith("0000-00-00"):
+        return None
     formats = [
         "%Y-%m-%d %H:%M:%S",
         "%Y-%m-%dT%H:%M:%S%z",
@@ -735,7 +994,7 @@ def find_first_text_value(item: dict[str, Any], fields: list[str]) -> tuple[str 
     """Find a deployment-specific field without requiring a fixed GLPI schema."""
     for field in fields:
         direct = _get_path(item, field)
-        if direct not in (None, ""):
+        if direct not in (None, "", "NULL"):
             return _value_to_text(direct), field
 
     lowered_fields = {_canonical_field_name(field) for field in fields}
@@ -749,7 +1008,7 @@ def find_first_text_value(item: dict[str, Any], fields: list[str]) -> tuple[str 
             for key, child in value.items():
                 key_text = str(key)
                 full_path = f"{path}.{key_text}" if path else key_text
-                if _canonical_field_name(key_text) in lowered_fields and child not in (None, ""):
+                if _canonical_field_name(key_text) in lowered_fields and child not in (None, "", "NULL"):
                     found = (_value_to_text(child), full_path)
                     return
                 visit(child, full_path)
@@ -762,7 +1021,6 @@ def find_first_text_value(item: dict[str, Any], fields: list[str]) -> tuple[str 
 
 
 def _canonical_field_name(value: str) -> str:
-    """Compare GLPI keys independent of case, hyphens, underscores, or spaces."""
     return "".join(character for character in value.casefold() if character.isalnum())
 
 
@@ -774,4 +1032,3 @@ def _get_path(item: Any, path: str) -> Any:
             continue
         return None
     return current
-

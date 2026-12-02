@@ -1,16 +1,19 @@
 [project]
 name = "glpi-asset-mcp"
-version = "0.1.0"
-description = "A lightweight MCP server for GLPI asset inventory queries and reports."
+version = "0.2.0"
+description = "Cache-backed MCP server and sync worker for GLPI 12 asset inventory queries and reports."
 requires-python = ">=3.10"
 dependencies = [
   "openpyxl>=3.1.0",
   "mcp>=2.0.0,<3.0.0",
+  "psycopg[binary]>=3.1.0,<4.0.0",
+  "prometheus-client>=0.20.0,<1.0.0",
 ]
 
 [project.scripts]
 glpi-asset-mcp = "glpi_asset_mcp.server:main"
+glpi-asset-mcp-http = "glpi_asset_mcp.http_server:main"
+glpi-asset-sync = "glpi_asset_mcp.sync_worker:main"
 
 [tool.setuptools]
 packages = ["glpi_asset_mcp"]
-

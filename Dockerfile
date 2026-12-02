@@ -22,8 +22,7 @@ USER app
 
 EXPOSE 8000
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD python -c "import socket; socket.create_connection(('127.0.0.1', 8000), timeout=3).close()"
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD python -c "import http.client as h, sys; c = h.HTTPConnection('127.0.0.1', 8000, timeout=4); c.request('GET', '/mcp'); sys.exit(0 if c.getresponse().status < 500 else 1)"
 
 CMD ["python", "-m", "glpi_asset_mcp.http_server"]
-
