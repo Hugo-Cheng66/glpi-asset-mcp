@@ -42,6 +42,9 @@ class Settings:
     sync_interval_seconds: int = 1800
     sync_batch_size: int = 200
     sync_batch_sleep: int = 2
+    sync_relational_batch_size: int = 2000
+    sync_relational_sleep: float = 0.0
+    sync_software_interval_seconds: int = 7200
     sync_max_backoff_seconds: int = 300
     sync_rate_limit_backoff_base_seconds: int = 30
     sync_rate_limit_max_consecutive: int = 3
@@ -58,7 +61,7 @@ class Settings:
     def from_env(cls) -> "Settings":
         base_url = os.environ.get("GLPI_BASE_URL", "").strip().rstrip("/")
         reports_dir = Path(os.environ.get("GLPI_REPORTS_DIR", "reports")).resolve()
-        timeout = _env_int("GLPI_REQUEST_TIMEOUT_SECONDS", 30, minimum=1)
+        timeout = _env_int("GLPI_REQUEST_TIMEOUT_SECONDS", 60, minimum=1)
         # Support both SYNC_BATCH_SLEEP and SYNC_SLEEP_SECONDS (strict int parsing).
         raw_sleep = (
             os.environ.get("SYNC_BATCH_SLEEP", "").strip()
@@ -70,6 +73,8 @@ class Settings:
             raise ValueError(f"SYNC_BATCH_SLEEP must be >= 0, got {sync_sleep}")
         throttle_raw = os.environ.get("GLPI_UPSTREAM_THROTTLE_SECONDS", "0.05").strip()
         throttle_sleep = max(0.0, float(throttle_raw)) if throttle_raw else 0.05
+        rel_sleep_raw = os.environ.get("SYNC_RELATIONAL_SLEEP", "0").strip()
+        rel_sleep = max(0.0, float(rel_sleep_raw)) if rel_sleep_raw else 0.0
 
         return cls(
             glpi_base_url=base_url,
@@ -86,6 +91,9 @@ class Settings:
             sync_interval_seconds=_env_int("SYNC_INTERVAL_SECONDS", 1800, minimum=30),
             sync_batch_size=_env_int("SYNC_BATCH_SIZE", 200, minimum=1),
             sync_batch_sleep=sync_sleep,
+            sync_relational_batch_size=_env_int("SYNC_RELATIONAL_BATCH_SIZE", 2000, minimum=100),
+            sync_relational_sleep=rel_sleep,
+            sync_software_interval_seconds=_env_int("SYNC_SOFTWARE_INTERVAL_SECONDS", 7200, minimum=0),
             sync_max_backoff_seconds=_env_int("SYNC_MAX_BACKOFF_SECONDS", 300, minimum=5),
             sync_rate_limit_backoff_base_seconds=_env_int("SYNC_RATE_LIMIT_BACKOFF_BASE_SECONDS", 30, minimum=1),
             sync_rate_limit_max_consecutive=_env_int("SYNC_RATE_LIMIT_MAX_CONSECUTIVE", 3, minimum=1),

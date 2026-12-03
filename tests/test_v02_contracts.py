@@ -103,6 +103,24 @@ class V02ContractTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             srv.glpi_raw_get({"itemtype": "User", "id": 1})
 
+    def test_sync_pagination_stop_rule_handles_server_page_cap(self) -> None:
+        from glpi_asset_mcp.sync_worker import _clean_dropdown, _has_more_pages
+
+        # Server caps page at 500 even though caller requested 2000, Content-Range total is 1200 -> keep paging!
+        self.assertTrue(_has_more_pages(500, 500, 1200, 2000))
+        self.assertFalse(_has_more_pages(200, 1200, 1200, 2000))
+        self.assertFalse(_has_more_pages(0, 500, 1200, 2000))
+        # No Content-Range total: fall back to page_len >= batch_size
+        self.assertTrue(_has_more_pages(200, 200, None, 200))
+        self.assertFalse(_has_more_pages(199, 199, None, 200))
+
+        # GLPI 12 unset dropdown FKs return integer 0 -> must clean to None
+        self.assertIsNone(_clean_dropdown(0))
+        self.assertIsNone(_clean_dropdown("0"))
+        self.assertIsNone(_clean_dropdown(""))
+        self.assertIsNone(_clean_dropdown(None))
+        self.assertEqual("SITE-01", _clean_dropdown("SITE-01"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -196,16 +196,17 @@ class GlpiClient:
         limit: int = 200,
         offset: int = 0,
         include_deleted: bool = False,
+        expand_dropdowns: bool = True,
         options: dict[str, str] | None = None,
     ) -> tuple[list[dict[str, Any]], int | None]:
         """Fetch one page and parse total count from Content-Range when provided."""
-        limit = max(1, min(limit, 500))
+        limit = max(1, min(limit, 5000))
         offset = max(0, offset)
         end = offset + limit - 1
         params: dict[str, str] = {
             "range": f"{offset}-{end}",
             "is_deleted": "1" if include_deleted else "0",
-            "expand_dropdowns": "true",
+            "expand_dropdowns": "true" if expand_dropdowns else "false",
         }
         if options:
             params.update({key: str(value) for key, value in options.items()})
@@ -225,9 +226,21 @@ class GlpiClient:
             return total
         return len(items)
 
-    def list_agents(self, *, offset: int = 0, limit: int = 200) -> tuple[list[dict[str, Any]], int | None]:
-        """Fetch GLPI 12 native /Agent records."""
-        return self.list_itemtype_page("Agent", limit=limit, offset=offset, include_deleted=False)
+    def list_agents(
+        self,
+        *,
+        offset: int = 0,
+        limit: int = 200,
+        expand_dropdowns: bool = False,
+    ) -> tuple[list[dict[str, Any]], int | None]:
+        """Fetch GLPI 12 native /Agent records (expand_dropdowns=False keeps items_id as int)."""
+        return self.list_itemtype_page(
+            "Agent",
+            limit=limit,
+            offset=offset,
+            include_deleted=False,
+            expand_dropdowns=expand_dropdowns,
+        )
 
     def list_items(
         self,
@@ -682,23 +695,23 @@ def normalize_asset(item: dict[str, Any], asset_type: str = "computer", *, inclu
         "serial": item.get("serial", ""),
         "asset_tag": item.get("otherserial", ""),
         "uuid": item.get("uuid", ""),
-        "location": _value_to_text(item.get("locations_id") or item.get("location")),
-        "status": _value_to_text(item.get("states_id") or item.get("status")),
-        "manufacturer": _value_to_text(item.get("manufacturers_id") or item.get("manufacturer")),
-        "model": _value_to_text(
+        "location": _dropdown_to_text(item.get("locations_id") or item.get("location")),
+        "status": _dropdown_to_text(item.get("states_id") or item.get("status")),
+        "manufacturer": _dropdown_to_text(item.get("manufacturers_id") or item.get("manufacturer")),
+        "model": _dropdown_to_text(
             item.get("computermodels_id")
             or item.get("networkequipmentmodels_id")
             or item.get("model")
         ),
         "agent_version": _value_to_text(item.get("agent_version") or ""),
         "last_inventory_update": _value_to_text(item.get("last_inventory_update") or ""),
-        "owner": _value_to_text(
+        "owner": _dropdown_to_text(
             item.get("owner")
             or item.get("users_id_tech")
             or item.get("users_id")
             or item.get("contact")
         ),
-        "owner_group": _value_to_text(
+        "owner_group": _dropdown_to_text(
             item.get("owner_group")
             or item.get("groups_id_tech")
             or item.get("groups_id")
@@ -895,6 +908,14 @@ def _first_value(item: dict[str, Any], *keys: str) -> str:
         if text:
             return text
     return ""
+
+
+def _dropdown_to_text(value: Any) -> str:
+    """Convert GLPI dropdown value to text, treating unset FK 0/'0' as empty."""
+    if value in (None, 0, "0", "", "NULL"):
+        return ""
+    text = _value_to_text(value).strip()
+    return "" if text == "0" else text
 
 
 def _value_to_text(value: Any) -> str:

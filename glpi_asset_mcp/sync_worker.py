@@ -62,6 +62,16 @@ def _clean_text(val: Any) -> str | None:
     return text
 
 
+def _clean_dropdown(val: Any) -> str | None:
+    """Clean GLPI dropdown values; treat unset integer FK 0 / '0' as None."""
+    if val in (None, 0, "0", "", "NULL"):
+        return None
+    text = _clean_text(val)
+    if text in (None, "0"):
+        return None
+    return text
+
+
 def _clean_int(val: Any, *, min_val: int, max_val: int) -> int | None:
     if val in (None, "", "NULL"):
         return None
@@ -110,6 +120,15 @@ def _clean_date(val: Any) -> str | None:
 def _clean_ts(val: Any, fallback: datetime) -> datetime:
     parsed = parse_glpi_datetime(_clean_text(val))
     return parsed if parsed is not None else fallback
+
+
+def _has_more_pages(page_len: int, offset: int, total: int | None, batch_size: int) -> bool:
+    """Pagination stop rule safe against GLPI server-side max range caps."""
+    if page_len <= 0:
+        return False
+    if total is not None:
+        return offset < total
+    return page_len >= batch_size
 
 
 def _log(event: str, **fields: Any) -> None:
@@ -209,14 +228,96 @@ class GlpiSyncWorker:
             )
         conn.commit()
 
-    def _fetch_agents_map(self, client: GlpiClient) -> dict[int, dict[str, Any]]:
-        """Load GLPI 12 native /Agent records keyed by linked Computer id."""
-        agents_by_comp: dict[int, dict[str, Any]] = {}
+    def _fetch_lookup_table(self, client: GlpiClient, itemtype: str) -> dict[int, str]:
+        """Load a small GLPI lookup table (OperatingSystem, OperatingSystemVersion, Filesystem)."""
+        table: dict[int, str] = {}
         offset = 0
-        batch_size = self.settings.sync_batch_size
+        batch_size = min(5000, self.settings.sync_relational_batch_size)
         while not self.stop_event.is_set():
             try:
-                page, total = self._call_with_backoff(client.list_agents, offset=offset, limit=batch_size)
+                page, total = self._call_with_backoff(
+                    client.list_itemtype_page,
+                    itemtype,
+                    limit=batch_size,
+                    offset=offset,
+                    include_deleted=False,
+                    expand_dropdowns=False,
+                )
+            except GlpiError as exc:
+                if exc.http_status in (400, 404):
+                    _log("lookup_endpoint_unavailable", itemtype=itemtype, detail=str(exc))
+                    break
+                raise
+            if not page:
+                break
+            for row in page:
+                rid = _clean_int(row.get("id"), min_val=1, max_val=2_000_000_000)
+                rname = _clean_text(row.get("name"))
+                if rid is not None and rname:
+                    table[rid] = rname
+            offset += len(page)
+            if not _has_more_pages(len(page), offset, total, batch_size):
+                break
+        return table
+
+    def _fetch_os_map(self, client: GlpiClient) -> dict[int, tuple[str | None, str | None]]:
+        """Load GLPI 12 /Item_OperatingSystem mapped to (os_name, os_version) per Computer id."""
+        os_names = self._fetch_lookup_table(client, "OperatingSystem")
+        os_vers = self._fetch_lookup_table(client, "OperatingSystemVersion")
+        if not os_names and not os_vers:
+            return {}
+
+        os_by_comp: dict[int, tuple[str | None, str | None]] = {}
+        offset = 0
+        batch_size = min(5000, self.settings.sync_relational_batch_size)
+        while not self.stop_event.is_set():
+            try:
+                page, total = self._call_with_backoff(
+                    client.list_itemtype_page,
+                    "Item_OperatingSystem",
+                    limit=batch_size,
+                    offset=offset,
+                    include_deleted=False,
+                    expand_dropdowns=False,
+                )
+            except GlpiError as exc:
+                if exc.http_status in (400, 404):
+                    _log("item_os_endpoint_unavailable", detail=str(exc))
+                    break
+                raise
+            if not page:
+                break
+            for row in page:
+                if str(row.get("itemtype") or "Computer").strip().lower() != "computer":
+                    continue
+                cid = _clean_int(row.get("items_id"), min_val=1, max_val=2_000_000_000)
+                if cid is None:
+                    continue
+                os_id = _clean_int(row.get("operatingsystems_id"), min_val=1, max_val=2_000_000_000)
+                ver_id = _clean_int(row.get("operatingsystemversions_id"), min_val=1, max_val=2_000_000_000)
+                os_name = os_names.get(os_id) if os_id else None
+                os_ver = os_vers.get(ver_id) if ver_id else None
+                if os_name or os_ver:
+                    os_by_comp[cid] = (os_name, os_ver)
+            offset += len(page)
+            if not _has_more_pages(len(page), offset, total, batch_size):
+                break
+        _log("os_map_loaded", computers=len(os_by_comp), os_catalog=len(os_names), os_versions=len(os_vers))
+        return os_by_comp
+
+    def _fetch_agents_map(self, client: GlpiClient) -> dict[int, dict[str, Any]]:
+        """Load GLPI 12 native /Agent records keyed by linked Computer id (expand_dropdowns=False)."""
+        agents_by_comp: dict[int, dict[str, Any]] = {}
+        offset = 0
+        batch_size = min(5000, self.settings.sync_relational_batch_size)
+        while not self.stop_event.is_set():
+            try:
+                page, total = self._call_with_backoff(
+                    client.list_agents,
+                    offset=offset,
+                    limit=batch_size,
+                    expand_dropdowns=False,
+                )
             except GlpiError as exc:
                 if exc.http_status in (400, 404):
                     _log("agent_endpoint_unavailable", detail=str(exc))
@@ -243,16 +344,16 @@ class GlpiSyncWorker:
                         "tag": _clean_text(ag.get("tag")),
                     }
             offset += len(page)
-            if len(page) < batch_size or (total is not None and offset >= total):
+            if not _has_more_pages(len(page), offset, total, batch_size):
                 break
         _log("agents_loaded", count=len(agents_by_comp))
         return agents_by_comp
 
-    def _fetch_ipaddresses_map(self, client: GlpiClient) -> dict[int, list[str]]:
-        """Fallback loader for GLPI /IPAddress by mainitems_id (covers soft-deleted NetworkName)."""
-        ips_by_comp: dict[int, list[str]] = {}
+    def _fetch_ipaddresses_map(self, client: GlpiClient) -> dict[str, dict[int, list[str]]]:
+        """Fallback loader for GLPI /IPAddress by mainitemtype+mainitems_id (covers soft-deleted NetworkName)."""
+        ips_by_type: dict[str, dict[int, list[str]]] = {"computer": {}, "networkequipment": {}}
         offset = 0
-        batch_size = self.settings.sync_batch_size
+        batch_size = min(5000, self.settings.sync_relational_batch_size)
         while not self.stop_event.is_set():
             try:
                 page, total = self._call_with_backoff(
@@ -261,6 +362,7 @@ class GlpiSyncWorker:
                     limit=batch_size,
                     offset=offset,
                     include_deleted=False,
+                    expand_dropdowns=False,
                 )
             except GlpiError as exc:
                 if exc.http_status in (400, 404):
@@ -270,20 +372,25 @@ class GlpiSyncWorker:
             if not page:
                 break
             for row in page:
-                if str(row.get("mainitemtype") or "").lower() != "computer":
+                mtype = str(row.get("mainitemtype") or "").strip().lower()
+                if mtype not in ips_by_type:
                     continue
-                cid = _clean_int(row.get("mainitems_id"), min_val=1, max_val=2_000_000_000)
+                iid = _clean_int(row.get("mainitems_id"), min_val=1, max_val=2_000_000_000)
                 ip_val = _clean_ip(row.get("name"))
-                if cid is None or not ip_val or ip_val in ("127.0.0.1", "::1", "0.0.0.0"):
+                if iid is None or not ip_val or ip_val in ("127.0.0.1", "::1", "0.0.0.0"):
                     continue
-                bucket = ips_by_comp.setdefault(cid, [])
+                bucket = ips_by_type[mtype].setdefault(iid, [])
                 if ip_val not in bucket:
                     bucket.append(ip_val)
             offset += len(page)
-            if len(page) < batch_size or (total is not None and offset >= total):
+            if not _has_more_pages(len(page), offset, total, batch_size):
                 break
-        _log("ipaddresses_fallback_loaded", computers=len(ips_by_comp))
-        return ips_by_comp
+        _log(
+            "ipaddresses_fallback_loaded",
+            computers=len(ips_by_type["computer"]),
+            net_devices=len(ips_by_type["networkequipment"]),
+        )
+        return ips_by_type
 
     def _upsert_computer_batch(
         self,
@@ -292,6 +399,10 @@ class GlpiSyncWorker:
         agents_map: dict[int, dict[str, Any]],
         fallback_ts: datetime,
         ips_map: dict[int, list[str]] | None = None,
+        os_map: dict[int, tuple[str | None, str | None]] | None = None,
+        *,
+        sync_disks: bool = True,
+        sync_softwares: bool = True,
     ) -> tuple[int, int, int, int, datetime | None]:
         """Atomically upsert assets + upsert-then-delete child net_iface/disk/software in one txn."""
         asset_rows: list[tuple[Any, ...]] = []
@@ -321,29 +432,40 @@ class GlpiSyncWorker:
             if max_mod is None or date_mod > max_mod:
                 max_mod = date_mod
 
-            os_name = _clean_text(item.get("operating_system") or item.get("operatingsystems_id"))
-            os_ver = _clean_text(item.get("os_version") or item.get("operatingsystemversions_id"))
+            rel_os_name, rel_os_ver = (os_map or {}).get(cid, (None, None))
+            os_name = (
+                _clean_dropdown(item.get("operating_system"))
+                or _clean_dropdown(item.get("operatingsystems_id"))
+                or rel_os_name
+            )
+            os_ver = (
+                _clean_dropdown(item.get("os_version"))
+                or _clean_dropdown(item.get("operatingsystemversions_id"))
+                or rel_os_ver
+            )
+            os_family = detect_os_family({**item, "operating_system": os_name or ""})
             owner_val = (
-                _clean_text(item.get("owner"))
-                or _clean_text(item.get("users_id_tech"))
-                or _clean_text(item.get("users_id"))
-                or _clean_text(item.get("contact"))
+                _clean_dropdown(item.get("owner"))
+                or _clean_dropdown(item.get("users_id_tech"))
+                or _clean_dropdown(item.get("users_id"))
+                or _clean_dropdown(item.get("contact"))
                 or ""
             )
             owner_group_val = (
-                _clean_text(item.get("owner_group"))
-                or _clean_text(item.get("groups_id_tech"))
-                or _clean_text(item.get("groups_id"))
+                _clean_dropdown(item.get("owner_group"))
+                or _clean_dropdown(item.get("groups_id_tech"))
+                or _clean_dropdown(item.get("groups_id"))
                 or ""
             )
             owner_email_val = _clean_text(item.get("owner_email")) or ""
-            if not owner_email_val and "@" in (_clean_text(item.get("contact")) or ""):
-                owner_email_val = _clean_text(item.get("contact")) or ""
+            contact_txt = _clean_text(item.get("contact")) or ""
+            if not owner_email_val and "@" in contact_txt:
+                owner_email_val = contact_txt
             extra = {
                 "operating_system": os_name or "",
-                "os_arch": _clean_text(item.get("os_arch")) or "",
-                "entity": _clean_text(item.get("entity") or item.get("entities_id")) or "",
-                "type": _clean_text(item.get("type") or item.get("computertypes_id")) or "",
+                "os_arch": _clean_dropdown(item.get("os_arch")) or "",
+                "entity": _clean_dropdown(item.get("entity") or item.get("entities_id")) or "",
+                "type": _clean_dropdown(item.get("type") or item.get("computertypes_id")) or "",
                 "asset_tag": _clean_text(item.get("otherserial")) or "",
                 "agent_tag": ag.get("tag") or "",
                 "owner": owner_val,
@@ -355,13 +477,13 @@ class GlpiSyncWorker:
                 name,
                 _clean_text(item.get("serial")),
                 _clean_text(item.get("uuid")),
-                detect_os_family(item),
+                os_family,
                 os_ver,
-                _clean_text(item.get("location") or item.get("locations_id")),
-                _clean_text(item.get("status") or item.get("states_id")),
+                _clean_dropdown(item.get("location") or item.get("locations_id")),
+                _clean_dropdown(item.get("status") or item.get("states_id")),
                 agent_ver,
-                _clean_text(item.get("manufacturer") or item.get("manufacturers_id")),
-                _clean_text(item.get("model") or item.get("computermodels_id")),
+                _clean_dropdown(item.get("manufacturer") or item.get("manufacturers_id")),
+                _clean_dropdown(item.get("model") or item.get("computermodels_id")),
                 _clean_int(item.get("cpu_cores"), min_val=0, max_val=32767),
                 _clean_int(item.get("memory_mb"), min_val=0, max_val=2_147_483_647),
                 last_inv,
@@ -419,80 +541,82 @@ class GlpiSyncWorker:
             iface_rows.extend(tuple(entry) for entry in comp_ifaces)
 
             # Child 2: Disks (dedupe on (asset_glpi_id, device, mount_point))
-            seen_disks: set[tuple[str | None, str | None]] = set()
-            for dk in extract_storage_rows(item):
-                dev = _clean_text(dk.get("name"))
-                mnt = _clean_text(dk.get("mount"))
-                if not dev and not mnt:
-                    continue
-                dkey = (dev, mnt)
-                if dkey in seen_disks:
-                    continue
-                seen_disks.add(dkey)
-                disk_rows.append((
-                    cid,
-                    dev,
-                    mnt,
-                    _clean_int(dk.get("total"), min_val=0, max_val=9_000_000_000_000),
-                    _clean_int(dk.get("free"), min_val=0, max_val=9_000_000_000_000),
-                    _clean_text(dk.get("filesystem") or dk.get("type")),
-                    now,
-                ))
+            if sync_disks:
+                seen_disks: set[tuple[str | None, str | None]] = set()
+                for dk in extract_storage_rows(item):
+                    dev = _clean_text(dk.get("name"))
+                    mnt = _clean_text(dk.get("mount"))
+                    if not dev and not mnt:
+                        continue
+                    dkey = (dev, mnt)
+                    if dkey in seen_disks:
+                        continue
+                    seen_disks.add(dkey)
+                    disk_rows.append((
+                        cid,
+                        dev,
+                        mnt,
+                        _clean_int(dk.get("total"), min_val=0, max_val=9_000_000_000_000),
+                        _clean_int(dk.get("free"), min_val=0, max_val=9_000_000_000_000),
+                        _clean_text(dk.get("filesystem") or dk.get("type")),
+                        now,
+                    ))
 
             # Child 3: Softwares (dedupe on (asset_glpi_id, glpi_id, version))
-            raw_sws = item.get("softwares")
-            seen_sw: set[tuple[int, str | None]] = set()
-            if isinstance(raw_sws, list):
-                for idx, sw in enumerate(raw_sws, start=1):
-                    if not isinstance(sw, dict):
-                        continue
-                    sw_name = _clean_text(sw.get("name") or sw.get("Display name"))
-                    if not sw_name:
-                        continue
-                    sw_id = _clean_int(sw.get("softwares_id") or sw.get("id"), min_val=1, max_val=2_000_000_000) or idx
-                    sw_ver = _clean_text(sw.get("version") or sw.get("Version"))
-                    skey = (sw_id, sw_ver)
-                    if skey in seen_sw:
-                        continue
-                    seen_sw.add(skey)
-                    sw_mod = _clean_ts(sw.get("date_mod") or sw.get("Updated"), date_mod)
-                    sw_rows.append((
-                        sw_id,
-                        cid,
-                        sw_name,
-                        sw_ver,
-                        _clean_text(sw.get("vendor") or sw.get("Discovery model")),
-                        _clean_date(sw.get("install_date")),
-                        sw_mod,
-                        now,
-                    ))
-            else:
-                for idx, sw in enumerate(extract_software_rows(item), start=1):
-                    sw_name = _clean_text(sw.get("Display name"))
-                    if not sw_name:
-                        continue
-                    sw_ver = _clean_text(sw.get("Version"))
-                    skey = (idx, sw_ver)
-                    if skey in seen_sw:
-                        continue
-                    seen_sw.add(skey)
-                    sw_mod = _clean_ts(sw.get("Updated"), date_mod)
-                    sw_rows.append((
-                        idx,
-                        cid,
-                        sw_name,
-                        sw_ver,
-                        _clean_text(sw.get("Discovery model")),
-                        None,
-                        sw_mod,
-                        now,
-                    ))
+            if sync_softwares:
+                raw_sws = item.get("softwares") if item.get("softwares") is not None else item.get("_softwares")
+                seen_sw: set[tuple[int, str | None]] = set()
+                if isinstance(raw_sws, list):
+                    for idx, sw in enumerate(raw_sws, start=1):
+                        if not isinstance(sw, dict):
+                            continue
+                        sw_name = _clean_text(sw.get("name") or sw.get("Display name"))
+                        if not sw_name:
+                            continue
+                        sw_id = _clean_int(sw.get("softwares_id") or sw.get("id"), min_val=1, max_val=2_000_000_000) or idx
+                        sw_ver = _clean_text(sw.get("version") or sw.get("Version"))
+                        skey = (sw_id, sw_ver)
+                        if skey in seen_sw:
+                            continue
+                        seen_sw.add(skey)
+                        sw_mod = _clean_ts(sw.get("date_mod") or sw.get("Updated"), date_mod)
+                        sw_rows.append((
+                            sw_id,
+                            cid,
+                            sw_name,
+                            sw_ver,
+                            _clean_text(sw.get("vendor") or sw.get("Discovery model")),
+                            _clean_date(sw.get("install_date")),
+                            sw_mod,
+                            now,
+                        ))
+                else:
+                    for idx, sw in enumerate(extract_software_rows(item), start=1):
+                        sw_name = _clean_text(sw.get("Display name"))
+                        if not sw_name:
+                            continue
+                        sw_ver = _clean_text(sw.get("Version"))
+                        skey = (idx, sw_ver)
+                        if skey in seen_sw:
+                            continue
+                        seen_sw.add(skey)
+                        sw_mod = _clean_ts(sw.get("Updated"), date_mod)
+                        sw_rows.append((
+                            idx,
+                            cid,
+                            sw_name,
+                            sw_ver,
+                            _clean_text(sw.get("Discovery model")),
+                            None,
+                            sw_mod,
+                            now,
+                        ))
 
         if not asset_ids:
             return 0, 0, 0, 0, max_mod
 
         with conn.cursor() as cur:
-            # 1) Upsert assets
+            # 1) Upsert assets (skip no-op updates via IS DISTINCT FROM to avoid dead tuples)
             cur.executemany(
                 """
                 INSERT INTO asset (
@@ -519,6 +643,17 @@ class GlpiSyncWorker:
                     synced_at = EXCLUDED.synced_at,
                     is_deleted = false,
                     extra = EXCLUDED.extra
+                WHERE (
+                    asset.name, asset.serial, asset.uuid, asset.os_family, asset.os_version,
+                    asset.location, asset.status, asset.agent_version, asset.manufacturer,
+                    asset.model, asset.cpu_cores, asset.memory_mb, asset.last_inventory_at,
+                    asset.glpi_date_mod, asset.is_deleted, asset.extra
+                ) IS DISTINCT FROM (
+                    EXCLUDED.name, EXCLUDED.serial, EXCLUDED.uuid, EXCLUDED.os_family, EXCLUDED.os_version,
+                    EXCLUDED.location, EXCLUDED.status, EXCLUDED.agent_version, EXCLUDED.manufacturer,
+                    EXCLUDED.model, EXCLUDED.cpu_cores, EXCLUDED.memory_mb, EXCLUDED.last_inventory_at,
+                    EXCLUDED.glpi_date_mod, false, EXCLUDED.extra
+                )
                 """,
                 asset_rows,
             )
@@ -553,6 +688,8 @@ class GlpiSyncWorker:
                         netmask = EXCLUDED.netmask,
                         is_primary = EXCLUDED.is_primary,
                         synced_at = EXCLUDED.synced_at
+                    WHERE (net_iface.ip, net_iface.netmask, net_iface.is_primary)
+                       IS DISTINCT FROM (EXCLUDED.ip, EXCLUDED.netmask, EXCLUDED.is_primary)
                     """
                 )
             cur.execute(
@@ -569,121 +706,504 @@ class GlpiSyncWorker:
                 (asset_ids,),
             )
 
-            # 3) Disks: TEMP + COPY + UPSERT THEN DELETE diff
-            cur.execute(
-                """
-                CREATE TEMP TABLE tmp_disk (
-                    asset_glpi_id BIGINT,
-                    device TEXT,
-                    mount_point TEXT,
-                    total_mb BIGINT,
-                    free_mb BIGINT,
-                    fs_type TEXT,
-                    synced_at TIMESTAMPTZ
-                ) ON COMMIT DROP
-                """
-            )
-            if disk_rows:
-                with cur.copy(
-                    "COPY tmp_disk (asset_glpi_id, device, mount_point, total_mb, free_mb, fs_type, synced_at) FROM STDIN"
-                ) as cp:
-                    for row in disk_rows:
-                        cp.write_row(row)
+            # 3) Disks: TEMP + COPY + UPSERT THEN DELETE diff (only when embedded in /Computer)
+            if sync_disks:
                 cur.execute(
                     """
-                    INSERT INTO disk (asset_glpi_id, device, mount_point, total_mb, free_mb, fs_type, synced_at)
-                    SELECT asset_glpi_id, device, mount_point, total_mb, free_mb, fs_type, synced_at
-                    FROM tmp_disk
-                    ON CONFLICT ON CONSTRAINT uq_disk DO UPDATE SET
-                        total_mb = EXCLUDED.total_mb,
-                        free_mb = EXCLUDED.free_mb,
-                        fs_type = EXCLUDED.fs_type,
-                        synced_at = EXCLUDED.synced_at
+                    CREATE TEMP TABLE tmp_disk (
+                        asset_glpi_id BIGINT,
+                        device TEXT,
+                        mount_point TEXT,
+                        total_mb BIGINT,
+                        free_mb BIGINT,
+                        fs_type TEXT,
+                        synced_at TIMESTAMPTZ
+                    ) ON COMMIT DROP
                     """
                 )
-            cur.execute(
-                """
-                DELETE FROM disk d
-                WHERE d.asset_glpi_id = ANY(%s)
-                  AND NOT EXISTS (
-                      SELECT 1 FROM tmp_disk t
-                      WHERE t.asset_glpi_id = d.asset_glpi_id
-                        AND t.device IS NOT DISTINCT FROM d.device
-                        AND t.mount_point IS NOT DISTINCT FROM d.mount_point
-                  )
-                """,
-                (asset_ids,),
-            )
+                if disk_rows:
+                    with cur.copy(
+                        "COPY tmp_disk (asset_glpi_id, device, mount_point, total_mb, free_mb, fs_type, synced_at) FROM STDIN"
+                    ) as cp:
+                        for row in disk_rows:
+                            cp.write_row(row)
+                    cur.execute(
+                        """
+                        INSERT INTO disk (asset_glpi_id, device, mount_point, total_mb, free_mb, fs_type, synced_at)
+                        SELECT asset_glpi_id, device, mount_point, total_mb, free_mb, fs_type, synced_at
+                        FROM tmp_disk
+                        ON CONFLICT ON CONSTRAINT uq_disk DO UPDATE SET
+                            total_mb = EXCLUDED.total_mb,
+                            free_mb = EXCLUDED.free_mb,
+                            fs_type = EXCLUDED.fs_type,
+                            synced_at = EXCLUDED.synced_at
+                        WHERE (disk.total_mb, disk.free_mb, disk.fs_type)
+                           IS DISTINCT FROM (EXCLUDED.total_mb, EXCLUDED.free_mb, EXCLUDED.fs_type)
+                        """
+                    )
+                cur.execute(
+                    """
+                    DELETE FROM disk d
+                    WHERE d.asset_glpi_id = ANY(%s)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM tmp_disk t
+                          WHERE t.asset_glpi_id = d.asset_glpi_id
+                            AND t.device IS NOT DISTINCT FROM d.device
+                            AND t.mount_point IS NOT DISTINCT FROM d.mount_point
+                      )
+                    """,
+                    (asset_ids,),
+                )
 
-            # 4) Software: TEMP + COPY + UPSERT THEN DELETE diff (blazing fast for 860k rows)
-            cur.execute(
-                """
-                CREATE TEMP TABLE tmp_software (
-                    glpi_id BIGINT,
-                    asset_glpi_id BIGINT,
-                    name TEXT,
-                    version TEXT,
-                    vendor TEXT,
-                    install_date DATE,
-                    glpi_date_mod TIMESTAMPTZ,
-                    synced_at TIMESTAMPTZ
-                ) ON COMMIT DROP
-                """
-            )
-            if sw_rows:
-                with cur.copy(
-                    "COPY tmp_software (glpi_id, asset_glpi_id, name, version, vendor, install_date, glpi_date_mod, synced_at) FROM STDIN"
-                ) as cp:
-                    for row in sw_rows:
-                        cp.write_row(row)
+            # 4) Software: TEMP + COPY + UPSERT THEN DELETE diff (only when embedded in /Computer)
+            if sync_softwares:
                 cur.execute(
                     """
-                    INSERT INTO software (glpi_id, asset_glpi_id, name, version, vendor, install_date, glpi_date_mod, synced_at)
-                    SELECT glpi_id, asset_glpi_id, name, version, vendor, install_date, glpi_date_mod, synced_at
-                    FROM tmp_software
-                    ON CONFLICT ON CONSTRAINT uq_software DO UPDATE SET
-                        name = EXCLUDED.name,
-                        vendor = EXCLUDED.vendor,
-                        install_date = EXCLUDED.install_date,
-                        glpi_date_mod = EXCLUDED.glpi_date_mod,
-                        synced_at = EXCLUDED.synced_at
+                    CREATE TEMP TABLE tmp_software (
+                        glpi_id BIGINT,
+                        asset_glpi_id BIGINT,
+                        name TEXT,
+                        version TEXT,
+                        vendor TEXT,
+                        install_date DATE,
+                        glpi_date_mod TIMESTAMPTZ,
+                        synced_at TIMESTAMPTZ
+                    ) ON COMMIT DROP
                     """
                 )
-            cur.execute(
-                """
-                DELETE FROM software s
-                WHERE s.asset_glpi_id = ANY(%s)
-                  AND NOT EXISTS (
-                      SELECT 1 FROM tmp_software t
-                      WHERE t.asset_glpi_id = s.asset_glpi_id
-                        AND t.glpi_id = s.glpi_id
-                        AND t.version IS NOT DISTINCT FROM s.version
-                  )
-                """,
-                (asset_ids,),
-            )
+                if sw_rows:
+                    with cur.copy(
+                        "COPY tmp_software (glpi_id, asset_glpi_id, name, version, vendor, install_date, glpi_date_mod, synced_at) FROM STDIN"
+                    ) as cp:
+                        for row in sw_rows:
+                            cp.write_row(row)
+                    cur.execute(
+                        """
+                        INSERT INTO software (glpi_id, asset_glpi_id, name, version, vendor, install_date, glpi_date_mod, synced_at)
+                        SELECT glpi_id, asset_glpi_id, name, version, vendor, install_date, glpi_date_mod, synced_at
+                        FROM tmp_software
+                        ON CONFLICT ON CONSTRAINT uq_software DO UPDATE SET
+                            name = EXCLUDED.name,
+                            vendor = EXCLUDED.vendor,
+                            install_date = EXCLUDED.install_date,
+                            glpi_date_mod = EXCLUDED.glpi_date_mod,
+                            synced_at = EXCLUDED.synced_at
+                        WHERE (software.name, software.vendor, software.install_date, software.glpi_date_mod)
+                           IS DISTINCT FROM (EXCLUDED.name, EXCLUDED.vendor, EXCLUDED.install_date, EXCLUDED.glpi_date_mod)
+                        """
+                    )
+                cur.execute(
+                    """
+                    DELETE FROM software s
+                    WHERE s.asset_glpi_id = ANY(%s)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM tmp_software t
+                          WHERE t.asset_glpi_id = s.asset_glpi_id
+                            AND t.glpi_id = s.glpi_id
+                            AND t.version IS NOT DISTINCT FROM s.version
+                      )
+                    """,
+                    (asset_ids,),
+                )
 
         conn.commit()
         return len(asset_ids), len(iface_rows), len(disk_rows), len(sw_rows), max_mod
+
+    def _sync_disks_relational(
+        self,
+        conn: psycopg.Connection,
+        client: GlpiClient,
+        valid_asset_ids: set[int],
+        asset_name_to_id: dict[str, int],
+    ) -> int:
+        """Real GLPI 12 fallback: paginate /Item_Disk (expand_dropdowns=False) + /Filesystem lookup."""
+        t0 = time.monotonic()
+        batch_size = min(5000, self.settings.sync_relational_batch_size)
+        sleep_s = self.settings.sync_relational_sleep
+        fs_map = self._fetch_lookup_table(client, "Filesystem")
+        offset = 0
+        now = datetime.now(timezone.utc)
+        seen_disks: set[tuple[int, str | None, str | None]] = set()
+        disk_rows: list[tuple[Any, ...]] = []
+        endpoint_ok = False
+
+        while not self.stop_event.is_set():
+            METRIC_BATCH_OFFSET.labels(entity="disk").set(offset)
+            try:
+                page, total = self._call_with_backoff(
+                    client.list_itemtype_page,
+                    "Item_Disk",
+                    limit=batch_size,
+                    offset=offset,
+                    include_deleted=False,
+                    expand_dropdowns=False,
+                )
+                endpoint_ok = True
+            except GlpiError as exc:
+                if exc.http_status in (400, 404) and offset == 0:
+                    _log("item_disk_endpoint_unavailable", detail=str(exc))
+                    return 0
+                raise
+            if not page:
+                break
+
+            for row in page:
+                if str(row.get("itemtype") or "Computer").strip().lower() != "computer":
+                    continue
+                cid = _clean_int(row.get("items_id"), min_val=1, max_val=2_000_000_000)
+                if cid is None:
+                    cname = _clean_text(row.get("items_id"))
+                    if cname:
+                        cid = asset_name_to_id.get(cname)
+                if cid is None or cid not in valid_asset_ids:
+                    continue
+                dev = _clean_text(row.get("device") or row.get("name"))
+                mnt = _clean_text(row.get("mountpoint") or row.get("mount_point"))
+                if not dev and not mnt:
+                    continue
+                dkey = (cid, dev, mnt)
+                if dkey in seen_disks:
+                    continue
+                seen_disks.add(dkey)
+                raw_fs = row.get("filesystems_id")
+                fs_id = _clean_int(raw_fs, min_val=1, max_val=2_000_000_000)
+                fs_name = fs_map.get(fs_id) if fs_id is not None else _clean_dropdown(raw_fs or row.get("filesystem"))
+                disk_rows.append((
+                    cid,
+                    dev,
+                    mnt,
+                    _clean_int(row.get("totalsize"), min_val=0, max_val=9_000_000_000_000),
+                    _clean_int(row.get("freesize"), min_val=0, max_val=9_000_000_000_000),
+                    fs_name,
+                    now,
+                ))
+
+            offset += len(page)
+            if not _has_more_pages(len(page), offset, total, batch_size):
+                break
+            if sleep_s > 0 and self._sleep(sleep_s):
+                raise InterruptedError("Stop requested during relational disk sync")
+
+        if not endpoint_ok:
+            return 0
+
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    CREATE TEMP TABLE tmp_disk_all (
+                        asset_glpi_id BIGINT,
+                        device TEXT,
+                        mount_point TEXT,
+                        total_mb BIGINT,
+                        free_mb BIGINT,
+                        fs_type TEXT,
+                        synced_at TIMESTAMPTZ
+                    ) ON COMMIT DROP
+                    """
+                )
+                if disk_rows:
+                    with cur.copy(
+                        "COPY tmp_disk_all (asset_glpi_id, device, mount_point, total_mb, free_mb, fs_type, synced_at) FROM STDIN"
+                    ) as cp:
+                        for r in disk_rows:
+                            cp.write_row(r)
+                    cur.execute("ANALYZE tmp_disk_all")
+                    cur.execute(
+                        """
+                        INSERT INTO disk (asset_glpi_id, device, mount_point, total_mb, free_mb, fs_type, synced_at)
+                        SELECT asset_glpi_id, device, mount_point, total_mb, free_mb, fs_type, synced_at
+                        FROM tmp_disk_all
+                        ON CONFLICT ON CONSTRAINT uq_disk DO UPDATE SET
+                            total_mb = EXCLUDED.total_mb,
+                            free_mb = EXCLUDED.free_mb,
+                            fs_type = EXCLUDED.fs_type,
+                            synced_at = EXCLUDED.synced_at
+                        WHERE (disk.total_mb, disk.free_mb, disk.fs_type)
+                           IS DISTINCT FROM (EXCLUDED.total_mb, EXCLUDED.free_mb, EXCLUDED.fs_type)
+                        """
+                    )
+                cur.execute(
+                    """
+                    DELETE FROM disk d
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM tmp_disk_all t
+                        WHERE t.asset_glpi_id = d.asset_glpi_id
+                          AND t.device IS NOT DISTINCT FROM d.device
+                          AND t.mount_point IS NOT DISTINCT FROM d.mount_point
+                    )
+                    """
+                )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+        _log("disks_relational_synced", rows=len(disk_rows), elapsed_s=round(time.monotonic() - t0, 2))
+        return len(disk_rows)
+
+    def _sync_softwares_relational(
+        self,
+        conn: psycopg.Connection,
+        client: GlpiClient,
+        valid_asset_ids: set[int],
+        asset_date_mod: dict[int, datetime],
+        fallback_ts: datetime,
+    ) -> tuple[int, datetime | None]:
+        """Real GLPI 12 fallback: paginate /Software + /SoftwareVersion + /Item_SoftwareVersion (zero N+1)."""
+        t0 = time.monotonic()
+        batch_size = min(5000, self.settings.sync_relational_batch_size)
+        sleep_s = self.settings.sync_relational_sleep
+        now = datetime.now(timezone.utc)
+
+        # 1) Software catalog (/Software with expand_dropdowns=True for vendor name)
+        sw_catalog: dict[int, tuple[str, str | None]] = {}
+        offset = 0
+        while not self.stop_event.is_set():
+            page, total = self._call_with_backoff(
+                client.list_itemtype_page,
+                "Software",
+                limit=batch_size,
+                offset=offset,
+                include_deleted=False,
+                expand_dropdowns=True,
+            )
+            if not page:
+                break
+            for row in page:
+                sw_id = _clean_int(row.get("id"), min_val=1, max_val=2_000_000_000)
+                sw_name = _clean_text(row.get("name"))
+                if sw_id is None or not sw_name:
+                    continue
+                vendor = _clean_dropdown(row.get("manufacturers_id") or row.get("vendor"))
+                sw_catalog[sw_id] = (sw_name, vendor)
+            offset += len(page)
+            if not _has_more_pages(len(page), offset, total, batch_size):
+                break
+            if sleep_s > 0 and self._sleep(sleep_s):
+                raise InterruptedError("Stop requested during Software catalog sync")
+
+        # 2) SoftwareVersion (/SoftwareVersion with expand_dropdowns=False to keep integer softwares_id)
+        sw_versions: dict[int, tuple[int, str | None, datetime | None]] = {}
+        offset = 0
+        while not self.stop_event.is_set():
+            page, total = self._call_with_backoff(
+                client.list_itemtype_page,
+                "SoftwareVersion",
+                limit=batch_size,
+                offset=offset,
+                include_deleted=False,
+                expand_dropdowns=False,
+            )
+            if not page:
+                break
+            for row in page:
+                sv_id = _clean_int(row.get("id"), min_val=1, max_val=2_000_000_000)
+                sw_id = _clean_int(row.get("softwares_id"), min_val=1, max_val=2_000_000_000)
+                if sv_id is None or sw_id is None:
+                    continue
+                ver_name = _clean_text(row.get("name"))
+                sv_mod = parse_glpi_datetime(_clean_text(row.get("date_mod")))
+                sw_versions[sv_id] = (sw_id, ver_name, sv_mod)
+            offset += len(page)
+            if not _has_more_pages(len(page), offset, total, batch_size):
+                break
+            if sleep_s > 0 and self._sleep(sleep_s):
+                raise InterruptedError("Stop requested during SoftwareVersion sync")
+
+        _log(
+            "software_metadata_loaded",
+            catalog_count=len(sw_catalog),
+            version_count=len(sw_versions),
+            elapsed_s=round(time.monotonic() - t0, 2),
+        )
+
+        # 3) Stream Item_SoftwareVersion (fallback Computer_SoftwareVersion) into TEMP table via COPY
+        endpoint = "Item_SoftwareVersion"
+        offset = 0
+        streamed_rows = 0
+        max_sw_mod: datetime | None = None
+
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    CREATE TEMP TABLE tmp_software_all (
+                        glpi_id BIGINT,
+                        asset_glpi_id BIGINT,
+                        name TEXT,
+                        version TEXT,
+                        vendor TEXT,
+                        install_date DATE,
+                        glpi_date_mod TIMESTAMPTZ,
+                        synced_at TIMESTAMPTZ
+                    ) ON COMMIT DROP
+                    """
+                )
+
+                while not self.stop_event.is_set():
+                    METRIC_BATCH_OFFSET.labels(entity="software").set(offset)
+                    try:
+                        page, total = self._call_with_backoff(
+                            client.list_itemtype_page,
+                            endpoint,
+                            limit=batch_size,
+                            offset=offset,
+                            include_deleted=False,
+                            expand_dropdowns=False,
+                        )
+                    except GlpiError as exc:
+                        if exc.http_status in (400, 404) and offset == 0 and endpoint == "Item_SoftwareVersion":
+                            _log("item_softwareversion_fallback", detail=str(exc), next_endpoint="Computer_SoftwareVersion")
+                            endpoint = "Computer_SoftwareVersion"
+                            continue
+                        if exc.http_status in (400, 404) and offset == 0:
+                            _log("software_relational_endpoint_unavailable", endpoint=endpoint, detail=str(exc))
+                            conn.rollback()
+                            return 0, None
+                        raise
+
+                    if not page:
+                        break
+
+                    page_rows: list[tuple[Any, ...]] = []
+                    for row in page:
+                        itype = row.get("itemtype")
+                        if itype is not None and str(itype).strip().lower() != "computer":
+                            continue
+                        cid = _clean_int(
+                            row.get("items_id") if row.get("items_id") is not None else row.get("computers_id"),
+                            min_val=1,
+                            max_val=2_000_000_000,
+                        )
+                        if cid is None or cid not in valid_asset_ids:
+                            continue
+                        sv_id = _clean_int(row.get("softwareversions_id"), min_val=1, max_val=2_000_000_000)
+                        if sv_id is None:
+                            continue
+                        sv_meta = sw_versions.get(sv_id)
+                        if sv_meta is None:
+                            continue
+                        sw_id, ver_name, sv_mod = sv_meta
+                        cat_meta = sw_catalog.get(sw_id)
+                        if cat_meta is None:
+                            continue
+                        sw_name, vendor = cat_meta
+                        inst_dt = _clean_date(row.get("date_install") or row.get("install_date"))
+                        sw_mod = (
+                            parse_glpi_datetime(_clean_text(row.get("date_mod")))
+                            or sv_mod
+                            or asset_date_mod.get(cid)
+                            or fallback_ts
+                        )
+                        if max_sw_mod is None or sw_mod > max_sw_mod:
+                            max_sw_mod = sw_mod
+                        page_rows.append((sw_id, cid, sw_name, ver_name, vendor, inst_dt, sw_mod, now))
+
+                    if page_rows:
+                        with cur.copy(
+                            "COPY tmp_software_all (glpi_id, asset_glpi_id, name, version, vendor, install_date, glpi_date_mod, synced_at) FROM STDIN"
+                        ) as cp:
+                            for r in page_rows:
+                                cp.write_row(r)
+                        streamed_rows += len(page_rows)
+
+                    offset += len(page)
+                    if not _has_more_pages(len(page), offset, total, batch_size):
+                        break
+                    if sleep_s > 0 and self._sleep(sleep_s):
+                        raise InterruptedError("Stop requested during relational software sync")
+
+                cur.execute("ANALYZE tmp_software_all")
+                if streamed_rows > 0:
+                    cur.execute(
+                        """
+                        INSERT INTO software (glpi_id, asset_glpi_id, name, version, vendor, install_date, glpi_date_mod, synced_at)
+                        SELECT DISTINCT ON (asset_glpi_id, glpi_id, version)
+                            glpi_id, asset_glpi_id, name, version, vendor, install_date, glpi_date_mod, synced_at
+                        FROM tmp_software_all
+                        ORDER BY asset_glpi_id, glpi_id, version, glpi_date_mod DESC, install_date DESC NULLS LAST
+                        ON CONFLICT ON CONSTRAINT uq_software DO UPDATE SET
+                            name = EXCLUDED.name,
+                            vendor = EXCLUDED.vendor,
+                            install_date = EXCLUDED.install_date,
+                            glpi_date_mod = EXCLUDED.glpi_date_mod,
+                            synced_at = EXCLUDED.synced_at
+                        WHERE (software.name, software.vendor, software.install_date, software.glpi_date_mod)
+                           IS DISTINCT FROM (EXCLUDED.name, EXCLUDED.vendor, EXCLUDED.install_date, EXCLUDED.glpi_date_mod)
+                        """
+                    )
+                cur.execute(
+                    """
+                    DELETE FROM software s
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM tmp_software_all t
+                        WHERE t.asset_glpi_id = s.asset_glpi_id
+                          AND t.glpi_id = s.glpi_id
+                          AND t.version IS NOT DISTINCT FROM s.version
+                    )
+                    """
+                )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+        _log(
+            "software_relational_synced",
+            endpoint=endpoint,
+            catalog_count=len(sw_catalog),
+            version_count=len(sw_versions),
+            rows_streamed=streamed_rows,
+            elapsed_s=round(time.monotonic() - t0, 2),
+        )
+        return streamed_rows, max_sw_mod
+
+    def _should_sync_software(self, conn: psycopg.Connection) -> tuple[bool, float | None]:
+        """Decide whether full relational software sync is due based on SYNC_SOFTWARE_INTERVAL_SECONDS."""
+        interval = self.settings.sync_software_interval_seconds
+        if interval <= 0:
+            return True, None
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT last_sync_status, last_sync_at, rows_total FROM sync_state WHERE entity = 'software'"
+            )
+            row = cur.fetchone()
+        if not row:
+            return True, None
+        status, last_sync_at, rows_total = row
+        if status != "ok" or last_sync_at is None or not rows_total or int(rows_total) <= 0:
+            return True, None
+        age_s = max(0.0, (datetime.now(timezone.utc) - last_sync_at).total_seconds())
+        return age_s >= interval, round(age_s, 1)
 
     def _sync_computers_and_children(
         self,
         conn: psycopg.Connection,
         client: GlpiClient,
         fallback_ts: datetime,
+        ips_by_type: dict[str, dict[int, list[str]]] | None = None,
     ) -> tuple[int, datetime | None]:
         """Sync computer + net_iface + disk + software; returns (entities_ok_delta, max_watermark)."""
-        for ent in ("computer", "net_iface", "disk", "software"):
+        sw_due, sw_age_s = self._should_sync_software(conn)
+        for ent in ("computer", "net_iface", "disk"):
             self._update_sync_state(conn, entity=ent, status="running", resume_offset=0, error=None)
+        if sw_due:
+            self._update_sync_state(conn, entity="software", status="running", resume_offset=0, error=None)
 
         agents_map = self._fetch_agents_map(client)
-        ips_map = self._fetch_ipaddresses_map(client)
+        os_map = self._fetch_os_map(client)
+        comp_ips_map = (ips_by_type or {}).get("computer") if ips_by_type is not None else self._fetch_ipaddresses_map(client).get("computer", {})
         offset = 0
         batch_size = self.settings.sync_batch_size
         sleep_s = self.settings.sync_batch_sleep
         seen_ids: list[int] = []
+        asset_date_mod: dict[int, datetime] = {}
+        asset_name_to_id: dict[str, int] = {}
         tot_assets = tot_ifaces = tot_disks = tot_sws = 0
         max_mod: datetime | None = None
+        saw_embedded_disks = False
+        saw_embedded_softwares = False
 
         while not self.stop_event.is_set():
             METRIC_BATCH_OFFSET.labels(entity="computer").set(offset)
@@ -702,8 +1222,20 @@ class GlpiSyncWorker:
             if not page:
                 break
 
+            page_has_disks = any(("disks" in it or "_disks" in it) for it in page)
+            page_has_softwares = any(("softwares" in it or "_softwares" in it) for it in page)
+            saw_embedded_disks = saw_embedded_disks or page_has_disks
+            saw_embedded_softwares = saw_embedded_softwares or page_has_softwares
+
             a_cnt, i_cnt, d_cnt, s_cnt, batch_mod = self._upsert_computer_batch(
-                conn, page, agents_map, fallback_ts, ips_map=ips_map
+                conn,
+                page,
+                agents_map,
+                fallback_ts,
+                ips_map=comp_ips_map,
+                os_map=os_map,
+                sync_disks=page_has_disks,
+                sync_softwares=page_has_softwares,
             )
             tot_assets += a_cnt
             tot_ifaces += i_cnt
@@ -713,6 +1245,10 @@ class GlpiSyncWorker:
                 cid = _clean_int(item.get("id"), min_val=1, max_val=2_000_000_000)
                 if cid is not None:
                     seen_ids.append(cid)
+                    asset_date_mod[cid] = _clean_ts(item.get("date_mod") or item.get("date_creation"), fallback_ts)
+                    cname = _clean_text(item.get("name"))
+                    if cname:
+                        asset_name_to_id[cname] = cid
             if batch_mod is not None and (max_mod is None or batch_mod > max_mod):
                 max_mod = batch_mod
 
@@ -726,9 +1262,11 @@ class GlpiSyncWorker:
                 batch_ifaces=i_cnt,
                 batch_disks=d_cnt,
                 batch_software=s_cnt,
+                embedded_disks=page_has_disks,
+                embedded_softwares=page_has_softwares,
             )
 
-            if len(page) < batch_size or (total is not None and offset >= total):
+            if not _has_more_pages(len(page), offset, total, batch_size):
                 break
             if sleep_s > 0 and self._sleep(sleep_s):
                 raise InterruptedError("Stop requested between computer batches")
@@ -741,6 +1279,26 @@ class GlpiSyncWorker:
                     (seen_ids,),
                 )
             conn.commit()
+
+        # Real GLPI 12 relational batch fallback when /Computer list omits disks/softwares
+        valid_asset_ids = set(seen_ids)
+        if valid_asset_ids and not saw_embedded_disks and not self.stop_event.is_set():
+            tot_disks = self._sync_disks_relational(conn, client, valid_asset_ids, asset_name_to_id)
+        sw_synced_this_round = saw_embedded_softwares
+        if valid_asset_ids and not saw_embedded_softwares and not self.stop_event.is_set():
+            if sw_due:
+                tot_sws, sw_wm = self._sync_softwares_relational(
+                    conn, client, valid_asset_ids, asset_date_mod, fallback_ts
+                )
+                sw_synced_this_round = True
+                if sw_wm is not None and (max_mod is None or sw_wm > max_mod):
+                    max_mod = sw_wm
+            else:
+                _log(
+                    "software_relational_skipped_fresh",
+                    age_seconds=sw_age_s,
+                    interval_seconds=self.settings.sync_software_interval_seconds,
+                )
 
         with conn.cursor() as cur:
             cur.execute("SELECT COUNT(*) FROM asset WHERE NOT is_deleted")
@@ -755,7 +1313,8 @@ class GlpiSyncWorker:
         self._update_sync_state(conn, entity="computer", status="ok", watermark=max_mod, rows_last_run=tot_assets, rows_total=db_assets, resume_offset=None)
         self._update_sync_state(conn, entity="net_iface", status="ok", watermark=max_mod, rows_last_run=tot_ifaces, rows_total=db_ifaces, resume_offset=None)
         self._update_sync_state(conn, entity="disk", status="ok", watermark=max_mod, rows_last_run=tot_disks, rows_total=db_disks, resume_offset=None)
-        self._update_sync_state(conn, entity="software", status="ok", watermark=max_mod, rows_last_run=tot_sws, rows_total=db_sws, resume_offset=None)
+        if sw_synced_this_round:
+            self._update_sync_state(conn, entity="software", status="ok", watermark=max_mod, rows_last_run=tot_sws, rows_total=db_sws, resume_offset=None)
         return 4, max_mod
 
     def _sync_net_devices(
@@ -763,6 +1322,7 @@ class GlpiSyncWorker:
         conn: psycopg.Connection,
         client: GlpiClient,
         fallback_ts: datetime,
+        net_ips_map: dict[int, list[str]] | None = None,
     ) -> tuple[int, datetime | None]:
         self._update_sync_state(conn, entity="net_device", status="running", resume_offset=0, error=None)
         offset = 0
@@ -793,27 +1353,35 @@ class GlpiSyncWorker:
                     continue
                 seen_ids.append(nid)
                 nets = extract_network_rows(item)
-                primary_ip = next((_clean_ip(n.get("ip")) for n in nets if _clean_ip(n.get("ip"))), None)
+                all_ips: list[str] = []
+                for n in nets:
+                    ip_c = _clean_ip(n.get("ip"))
+                    if ip_c and ip_c not in all_ips:
+                        all_ips.append(ip_c)
+                for fb_ip in (net_ips_map or {}).get(nid, []):
+                    if fb_ip not in all_ips:
+                        all_ips.append(fb_ip)
+                primary_ip = all_ips[0] if all_ips else None
                 primary_mac = next((_clean_mac(n.get("mac")) for n in nets if _clean_mac(n.get("mac"))), None)
                 date_mod = _clean_ts(item.get("date_mod") or item.get("date_creation"), fallback_ts)
                 if max_mod is None or date_mod > max_mod:
                     max_mod = date_mod
                 extra = {
-                    "entity": _clean_text(item.get("entity") or item.get("entities_id")) or "",
+                    "entity": _clean_dropdown(item.get("entity") or item.get("entities_id")) or "",
                     "asset_tag": _clean_text(item.get("otherserial")) or "",
                     "network_ports": len(nets),
-                    "all_ips": [ip for ip in (_clean_ip(n.get("ip")) for n in nets) if ip][:10],
+                    "all_ips": all_ips[:10],
                     "owner": (
-                        _clean_text(item.get("owner"))
-                        or _clean_text(item.get("users_id_tech"))
-                        or _clean_text(item.get("users_id"))
-                        or _clean_text(item.get("contact"))
+                        _clean_dropdown(item.get("owner"))
+                        or _clean_dropdown(item.get("users_id_tech"))
+                        or _clean_dropdown(item.get("users_id"))
+                        or _clean_dropdown(item.get("contact"))
                         or ""
                     ),
                     "owner_group": (
-                        _clean_text(item.get("owner_group"))
-                        or _clean_text(item.get("groups_id_tech"))
-                        or _clean_text(item.get("groups_id"))
+                        _clean_dropdown(item.get("owner_group"))
+                        or _clean_dropdown(item.get("groups_id_tech"))
+                        or _clean_dropdown(item.get("groups_id"))
                         or ""
                     ),
                 }
@@ -822,12 +1390,12 @@ class GlpiSyncWorker:
                     _clean_text(item.get("name")) or f"netdev-{nid}",
                     primary_ip,
                     primary_mac,
-                    _clean_text(item.get("device_type") or item.get("networkequipmenttypes_id")),
-                    _clean_text(item.get("manufacturer") or item.get("manufacturers_id")),
-                    _clean_text(item.get("model") or item.get("networkequipmentmodels_id")),
+                    _clean_dropdown(item.get("device_type") or item.get("networkequipmenttypes_id")),
+                    _clean_dropdown(item.get("manufacturer") or item.get("manufacturers_id")),
+                    _clean_dropdown(item.get("model") or item.get("networkequipmentmodels_id")),
                     _clean_text(item.get("serial")),
-                    _clean_text(item.get("location") or item.get("locations_id")),
-                    _clean_text(item.get("status") or item.get("states_id")),
+                    _clean_dropdown(item.get("location") or item.get("locations_id")),
+                    _clean_dropdown(item.get("status") or item.get("states_id")),
                     _clean_text(item.get("firmware")),
                     date_mod,
                     now,
@@ -857,6 +1425,15 @@ class GlpiSyncWorker:
                             glpi_date_mod = EXCLUDED.glpi_date_mod,
                             synced_at = EXCLUDED.synced_at,
                             extra = EXCLUDED.extra
+                        WHERE (
+                            net_device.name, net_device.ip, net_device.mac, net_device.device_type,
+                            net_device.manufacturer, net_device.model, net_device.serial, net_device.location,
+                            net_device.status, net_device.firmware, net_device.glpi_date_mod, net_device.extra
+                        ) IS DISTINCT FROM (
+                            EXCLUDED.name, EXCLUDED.ip, EXCLUDED.mac, EXCLUDED.device_type,
+                            EXCLUDED.manufacturer, EXCLUDED.model, EXCLUDED.serial, EXCLUDED.location,
+                            EXCLUDED.status, EXCLUDED.firmware, EXCLUDED.glpi_date_mod, EXCLUDED.extra
+                        )
                         """,
                         rows_to_upsert,
                     )
@@ -865,7 +1442,7 @@ class GlpiSyncWorker:
 
             offset += len(page)
             self._update_sync_state(conn, entity="net_device", status="running", resume_offset=offset)
-            if len(page) < batch_size or (total is not None and offset >= total):
+            if not _has_more_pages(len(page), offset, total, batch_size):
                 break
             if sleep_s > 0 and self._sleep(sleep_s):
                 raise InterruptedError("Stop requested between net_device batches")
@@ -924,41 +1501,55 @@ class GlpiSyncWorker:
             max_watermark: datetime | None = None
             aborted = False
 
-            with GlpiClient(self.settings) as client:
-                try:
-                    ok_cnt, comp_wm = self._sync_computers_and_children(conn, client, fallback_ts)
-                    entities_ok += ok_cnt
-                    if comp_wm is not None and (max_watermark is None or comp_wm > max_watermark):
-                        max_watermark = comp_wm
-                except RateLimitAbortedError as exc:
-                    aborted = True
-                    for ent in ("computer", "net_iface", "disk", "software"):
-                        self._update_sync_state(conn, entity=ent, status="aborted", error=str(exc))
-                    _log("sync_aborted_429", scope="computer", error=str(exc))
-                except InterruptedError:
-                    _log("sync_interrupted", scope="computer")
-                    return False
-                except Exception as exc:
-                    for ent in ("computer", "net_iface", "disk", "software"):
-                        self._update_sync_state(conn, entity=ent, status="failed", error=str(exc)[:500])
-                    _log("sync_entity_failed", scope="computer", error=str(exc))
-
-                if not aborted and not self.stop_event.is_set():
+            try:
+                with GlpiClient(self.settings) as client:
+                    ips_by_type = self._fetch_ipaddresses_map(client)
                     try:
-                        ok_cnt, net_wm = self._sync_net_devices(conn, client, fallback_ts)
+                        ok_cnt, comp_wm = self._sync_computers_and_children(
+                            conn, client, fallback_ts, ips_by_type=ips_by_type
+                        )
                         entities_ok += ok_cnt
-                        if net_wm is not None and (max_watermark is None or net_wm > max_watermark):
-                            max_watermark = net_wm
+                        if comp_wm is not None and (max_watermark is None or comp_wm > max_watermark):
+                            max_watermark = comp_wm
                     except RateLimitAbortedError as exc:
                         aborted = True
-                        self._update_sync_state(conn, entity="net_device", status="aborted", error=str(exc))
-                        _log("sync_aborted_429", scope="net_device", error=str(exc))
+                        for ent in ("computer", "net_iface", "disk", "software"):
+                            self._update_sync_state(conn, entity=ent, status="aborted", error=str(exc))
+                        _log("sync_aborted_429", scope="computer", error=str(exc))
                     except InterruptedError:
-                        _log("sync_interrupted", scope="net_device")
+                        _log("sync_interrupted", scope="computer")
                         return False
                     except Exception as exc:
-                        self._update_sync_state(conn, entity="net_device", status="failed", error=str(exc)[:500])
-                        _log("sync_entity_failed", scope="net_device", error=str(exc))
+                        for ent in ("computer", "net_iface", "disk", "software"):
+                            self._update_sync_state(conn, entity=ent, status="failed", error=str(exc)[:500])
+                        _log("sync_entity_failed", scope="computer", error=str(exc))
+
+                    if not aborted and not self.stop_event.is_set():
+                        try:
+                            ok_cnt, net_wm = self._sync_net_devices(
+                                conn, client, fallback_ts, net_ips_map=ips_by_type.get("networkequipment")
+                            )
+                            entities_ok += ok_cnt
+                            if net_wm is not None and (max_watermark is None or net_wm > max_watermark):
+                                max_watermark = net_wm
+                        except RateLimitAbortedError as exc:
+                            aborted = True
+                            self._update_sync_state(conn, entity="net_device", status="aborted", error=str(exc))
+                            _log("sync_aborted_429", scope="net_device", error=str(exc))
+                        except InterruptedError:
+                            _log("sync_interrupted", scope="net_device")
+                            return False
+                        except Exception as exc:
+                            self._update_sync_state(conn, entity="net_device", status="failed", error=str(exc)[:500])
+                            _log("sync_entity_failed", scope="net_device", error=str(exc))
+            except GlpiError as exc:
+                _log("glpi_session_failed", code=exc.code, http_status=exc.http_status, error=str(exc)[:500])
+                for ent in ("computer", "net_iface", "disk", "software", "net_device"):
+                    self._update_sync_state(conn, entity=ent, status="failed", error=str(exc)[:500])
+                return False
+            except Exception as exc:
+                _log("glpi_session_error", error=str(exc)[:500])
+                return False
 
             completed_at = datetime.now(timezone.utc)
             duration_ms = max(1, int((completed_at - started_at).total_seconds() * 1000))
