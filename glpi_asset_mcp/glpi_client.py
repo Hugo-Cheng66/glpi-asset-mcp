@@ -1053,3 +1053,61 @@ def _get_path(item: Any, path: str) -> Any:
             continue
         return None
     return current
+
+
+INVENTORY_SOURCES = ("local_agent", "remote_inventory", "manual", "orphaned_inventory")
+
+
+def parse_glpi_bool(value: Any) -> bool | None:
+    """Parse GLPI integer/string/boolean flags (0/1/true/false) preserving None when absent."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value != 0
+    text = str(value).strip().casefold()
+    if not text or text == "null":
+        return None
+    if text in ("1", "true", "yes"):
+        return True
+    if text in ("0", "false", "no"):
+        return False
+    return None
+
+
+def classify_inventory_source(
+    *,
+    is_dynamic: bool | None,
+    update_source: str | None,
+    has_agent: bool,
+    agent_version: str | None,
+    has_last_inventory: bool,
+) -> str:
+    """Classify a GLPI Computer's discovery/inventory provenance into 4 explicit buckets.
+
+    Buckets (Plan A):
+      - local_agent:        Dynamic inventory with a local GLPI Agent (has agent + version).
+      - remote_inventory:   Remote/agentless inventory (e.g. vCenter/ESX task: linked Agent
+                            record without local agent version, or ESX/Remote update source).
+      - manual:             Manually maintained or never-inventoried assets (is_dynamic=0,
+                            update_source contains 'manual', or no agent and no inventory date).
+      - orphaned_inventory: Has a historical last_inventory_update (and is dynamic / non-manual)
+                            but its linked GLPI Agent record is missing.
+    """
+    src_low = (update_source or "").strip().casefold()
+    ver_clean = (agent_version or "").strip()
+    is_manual_src = "manual" in src_low
+    is_remote_src = any(tok in src_low for tok in ("esx", "remote", "vcenter"))
+
+    if has_agent:
+        if is_remote_src or not ver_clean:
+            return "remote_inventory"
+        return "local_agent"
+
+    # No linked GLPI Agent record
+    if not has_last_inventory:
+        return "manual"
+    if is_dynamic is False or is_manual_src:
+        return "manual"
+    return "orphaned_inventory"

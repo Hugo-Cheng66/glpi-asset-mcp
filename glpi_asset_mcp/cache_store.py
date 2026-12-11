@@ -6,8 +6,39 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from .glpi_client import INVENTORY_SOURCES
 from .meta import utc_iso
 from .reports import generate_report
+
+VALID_AGENT_STATUSES = ("active", "stale", "manual", "unknown")
+
+
+def _inv_source_sql(alias: str = "") -> str:
+    """SQL expression for inventory_source with safe fallback before first re-sync."""
+    p = f"{alias}." if alias else ""
+    return (
+        f"COALESCE("
+        f"NULLIF({p}extra->>'inventory_source', ''), "
+        f"CASE "
+        f"WHEN {p}last_inventory_at IS NULL AND COALESCE({p}agent_version, '') = '' THEN 'manual' "
+        f"WHEN COALESCE({p}agent_version, '') <> '' THEN 'local_agent' "
+        f"ELSE 'remote_inventory' "
+        f"END"
+        f")"
+    )
+
+
+def _format_agent_version(raw_ver: str | None, inv_source: str) -> str:
+    ver = (raw_ver or "").strip()
+    if ver:
+        return ver
+    if inv_source == "remote_inventory":
+        return "remote_inventory (no local agent)"
+    if inv_source == "manual":
+        return "none (manual)"
+    if inv_source == "orphaned_inventory":
+        return "missing (orphaned)"
+    return "unknown"
 
 
 class CacheUnavailableError(RuntimeError):
@@ -129,9 +160,19 @@ class AssetCacheStore:
             )
             os_breakdown = {row[0]: int(row[1]) for row in cur.fetchall()}
 
+            inv_src_expr = _inv_source_sql()
+
             cur.execute(
-                """
-                SELECT COALESCE(NULLIF(agent_version, ''), 'unknown'), COUNT(*)
+                f"""
+                SELECT
+                    CASE
+                        WHEN NULLIF(agent_version, '') IS NOT NULL THEN agent_version
+                        WHEN {inv_src_expr} = 'remote_inventory' THEN 'remote_inventory (no local agent)'
+                        WHEN {inv_src_expr} = 'manual' THEN 'manual (no agent)'
+                        WHEN {inv_src_expr} = 'orphaned_inventory' THEN 'orphaned_inventory (missing agent)'
+                        ELSE 'unknown'
+                    END AS ver_bucket,
+                    COUNT(*)
                 FROM asset
                 WHERE NOT is_deleted
                 GROUP BY 1
@@ -142,20 +183,48 @@ class AssetCacheStore:
             agent_versions = {row[0]: int(row[1]) for row in cur.fetchall()}
 
             cur.execute(
-                """
+                f"""
                 SELECT
+                    {inv_src_expr} AS inv_source,
+                    COUNT(*) AS total_cnt,
                     COUNT(*) FILTER (WHERE last_inventory_at IS NOT NULL AND last_inventory_at >= now() - interval '30 days') AS active_30d,
                     COUNT(*) FILTER (WHERE last_inventory_at IS NOT NULL AND last_inventory_at < now() - interval '30 days') AS stale_30d,
-                    COUNT(*) FILTER (WHERE last_inventory_at IS NULL) AS unknown_inventory
+                    COUNT(*) FILTER (WHERE last_inventory_at IS NULL) AS no_inventory
                 FROM asset
                 WHERE NOT is_deleted
+                GROUP BY 1
+                ORDER BY 2 DESC
                 """
             )
-            a_row = cur.fetchone()
+            src_rows = cur.fetchall()
+            computers_by_inventory_source: dict[str, int] = {}
+            by_source_health: dict[str, dict[str, int]] = {}
+            active_total = 0
+            stale_total = 0
+            manual_no_inv = 0
+            unknown_inv = 0
+            for src_name, tot, act, stl, no_inv in src_rows:
+                tot_i, act_i, stl_i, no_inv_i = int(tot), int(act), int(stl), int(no_inv)
+                computers_by_inventory_source[src_name] = tot_i
+                by_source_health[src_name] = {
+                    "total": tot_i,
+                    "active_30d": act_i,
+                    "stale_30d": stl_i,
+                    "no_inventory": no_inv_i,
+                }
+                active_total += act_i
+                stale_total += stl_i
+                if src_name == "manual":
+                    manual_no_inv += no_inv_i
+                else:
+                    unknown_inv += no_inv_i
+
             agent_health = {
-                "active_30d": int(a_row[0]),
-                "stale_30d": int(a_row[1]),
-                "unknown_inventory": int(a_row[2]),
+                "active_30d": active_total,
+                "stale_30d": stale_total,
+                "manual_no_inventory": manual_no_inv,
+                "unknown_inventory": unknown_inv,
+                "by_inventory_source": by_source_health,
             }
 
             cur.execute("SELECT COUNT(*) FROM net_device")
@@ -191,6 +260,7 @@ class AssetCacheStore:
             "network_interfaces_total": iface_total,
             "disks_total": disk_total,
             "computers_by_os_family": os_breakdown,
+            "computers_by_inventory_source": computers_by_inventory_source,
             "agent_health_30d": agent_health,
             "top_agent_versions": agent_versions,
             "network_devices_by_manufacturer": net_manufacturers,
@@ -201,12 +271,37 @@ class AssetCacheStore:
         *,
         query: str | None = None,
         agent_version: str | None = None,
+        inventory_source: str | None = None,
+        status: str | None = None,
         stale_days: int = 30,
         limit: int = 50,
     ) -> dict[str, Any]:
         limit = max(1, min(limit, 300))
+        inv_src_expr = _inv_source_sql("a")
         clauses = ["NOT a.is_deleted"]
         params: list[Any] = []
+
+        if inventory_source and inventory_source.strip():
+            src_val = inventory_source.strip().lower()
+            if src_val not in INVENTORY_SOURCES:
+                raise ValueError(f"Unsupported inventory_source: {inventory_source!r}. Must be one of {', '.join(INVENTORY_SOURCES)}")
+            clauses.append(f"{inv_src_expr} = %s")
+            params.append(src_val)
+
+        if status and status.strip():
+            st_val = status.strip().lower()
+            if st_val not in VALID_AGENT_STATUSES:
+                raise ValueError(f"Unsupported status: {status!r}. Must be one of {', '.join(VALID_AGENT_STATUSES)}")
+            if st_val == "active":
+                clauses.append("a.last_inventory_at IS NOT NULL AND a.last_inventory_at >= now() - (%s || ' days')::interval")
+                params.append(stale_days)
+            elif st_val == "stale":
+                clauses.append("a.last_inventory_at IS NOT NULL AND a.last_inventory_at < now() - (%s || ' days')::interval")
+                params.append(stale_days)
+            elif st_val == "manual":
+                clauses.append(f"a.last_inventory_at IS NULL AND {inv_src_expr} = 'manual'")
+            elif st_val == "unknown":
+                clauses.append(f"a.last_inventory_at IS NULL AND {inv_src_expr} <> 'manual'")
 
         if agent_version and agent_version.strip():
             clauses.append("COALESCE(a.agent_version, '') ILIKE %s")
@@ -219,10 +314,12 @@ class AssetCacheStore:
                 "a.name ILIKE %s OR COALESCE(a.os_version, '') ILIKE %s "
                 "OR COALESCE(a.os_family, '') ILIKE %s OR COALESCE(a.location, '') ILIKE %s "
                 "OR COALESCE(a.agent_version, '') ILIKE %s "
+                "OR COALESCE(a.extra->>'operating_system', '') ILIKE %s "
+                "OR COALESCE(a.extra->>'update_source', '') ILIKE %s "
                 "OR EXISTS (SELECT 1 FROM net_iface ni WHERE ni.asset_glpi_id = a.glpi_id AND host(ni.ip) ILIKE %s)"
                 ")"
             )
-            params.extend([q, q, q, q, q, q])
+            params.extend([q, q, q, q, q, q, q, q])
 
         where_sql = " AND ".join(clauses)
 
@@ -236,7 +333,10 @@ class AssetCacheStore:
                                      AND a.last_inventory_at >= now() - (%s || ' days')::interval) AS active_cnt,
                     COUNT(*) FILTER (WHERE a.last_inventory_at IS NOT NULL
                                      AND a.last_inventory_at < now() - (%s || ' days')::interval) AS stale_cnt,
-                    COUNT(*) FILTER (WHERE a.last_inventory_at IS NULL) AS unknown_cnt
+                    COUNT(*) FILTER (WHERE a.last_inventory_at IS NULL
+                                     AND {inv_src_expr} = 'manual') AS manual_cnt,
+                    COUNT(*) FILTER (WHERE a.last_inventory_at IS NULL
+                                     AND {inv_src_expr} <> 'manual') AS unknown_cnt
                 FROM asset a
                 WHERE {where_sql}
                 """,
@@ -246,7 +346,20 @@ class AssetCacheStore:
             total_matches = int(c_row[0])
             active_cnt = int(c_row[1])
             stale_cnt = int(c_row[2])
-            unknown_cnt = int(c_row[3])
+            manual_cnt = int(c_row[3])
+            unknown_cnt = int(c_row[4])
+
+            cur.execute(
+                f"""
+                SELECT {inv_src_expr} AS inv_source, COUNT(*)
+                FROM asset a
+                WHERE {where_sql}
+                GROUP BY 1
+                ORDER BY 2 DESC
+                """,
+                params,
+            )
+            by_inventory_source = {row[0]: int(row[1]) for row in cur.fetchall()}
 
             cur.execute(
                 f"""
@@ -255,7 +368,7 @@ class AssetCacheStore:
                     a.name,
                     a.os_family,
                     a.os_version,
-                    COALESCE(NULLIF(a.agent_version, ''), 'unknown') AS agent_version,
+                    COALESCE(a.agent_version, '') AS agent_version,
                     a.last_inventory_at,
                     a.location,
                     COALESCE(a.extra->>'operating_system', '') AS operating_system,
@@ -271,7 +384,9 @@ class AssetCacheStore:
                     ) AS ips,
                     COALESCE(a.extra->>'owner', '') AS owner,
                     COALESCE(a.extra->>'owner_group', '') AS owner_group,
-                    COALESCE(a.extra->>'owner_email', '') AS owner_email
+                    COALESCE(a.extra->>'owner_email', '') AS owner_email,
+                    {inv_src_expr} AS inventory_source,
+                    COALESCE(a.extra->>'update_source', '') AS update_source
                 FROM asset a
                 WHERE {where_sql}
                 ORDER BY a.last_inventory_at ASC NULLS LAST, a.glpi_id ASC
@@ -285,25 +400,29 @@ class AssetCacheStore:
         agents: list[dict[str, Any]] = []
         for r in rows:
             last_inv: datetime | None = r[5]
+            inv_src = str(r[12] or "manual")
             age_days: int | None = None
-            status = "unknown"
             if last_inv is not None:
                 if last_inv.tzinfo is None:
                     last_inv = last_inv.replace(tzinfo=timezone.utc)
                 age_days = max(0, (now - last_inv.astimezone(timezone.utc)).days)
-                status = "stale" if age_days >= stale_days else "active"
+                row_status = "stale" if age_days >= stale_days else "active"
+            else:
+                row_status = "manual" if inv_src == "manual" else "unknown"
             agents.append({
                 "id": int(r[0]),
                 "hostname": r[1],
-                "status": status,
+                "status": row_status,
+                "inventory_source": inv_src,
+                "update_source": r[13] or "",
                 "ip_addresses": list(r[8] or []),
                 "owner": r[9] or "",
                 "owner_group": r[10] or "",
                 "owner_email": r[11] or "",
                 "os": r[7] or r[3] or "",
                 "os_family": r[2] or "unknown",
-                "agent_version": r[4],
-                "last_inventory": utc_iso(last_inv) or "unknown",
+                "agent_version": _format_agent_version(r[4], inv_src),
+                "last_inventory": utc_iso(last_inv) or ("none (manual)" if inv_src == "manual" else "unknown"),
                 "age_days": age_days,
                 "location": r[6] or "",
             })
@@ -314,8 +433,10 @@ class AssetCacheStore:
                 "returned": len(agents),
                 "active": active_cnt,
                 "stale": stale_cnt,
+                "manual": manual_cnt,
                 "unknown": unknown_cnt,
                 "stale_threshold_days": stale_days,
+                "by_inventory_source": by_inventory_source,
             },
             "total_matches": total_matches,
             "returned": len(agents),
@@ -328,17 +449,26 @@ class AssetCacheStore:
         *,
         query: str | None = None,
         os_family: str | None = None,
+        inventory_source: str | None = None,
         ip: str | None = None,
         software: str | None = None,
         limit: int = 50,
     ) -> dict[str, Any]:
         limit = max(1, min(limit, 300))
+        inv_src_expr = _inv_source_sql("a")
         clauses = ["NOT a.is_deleted"]
         params: list[Any] = []
 
         if os_family and os_family.strip():
             clauses.append("a.os_family = %s")
             params.append(os_family.strip().lower())
+
+        if inventory_source and inventory_source.strip():
+            src_val = inventory_source.strip().lower()
+            if src_val not in INVENTORY_SOURCES:
+                raise ValueError(f"Unsupported inventory_source: {inventory_source!r}. Must be one of {', '.join(INVENTORY_SOURCES)}")
+            clauses.append(f"{inv_src_expr} = %s")
+            params.append(src_val)
 
         if query and query.strip():
             q = f"%{query.strip()}%"
@@ -391,7 +521,9 @@ class AssetCacheStore:
                     (SELECT COUNT(*) FROM software s WHERE s.asset_glpi_id = a.glpi_id) AS sw_count,
                     COALESCE(a.extra->>'owner', '') AS owner,
                     COALESCE(a.extra->>'owner_group', '') AS owner_group,
-                    COALESCE(a.extra->>'owner_email', '') AS owner_email
+                    COALESCE(a.extra->>'owner_email', '') AS owner_email,
+                    {inv_src_expr} AS inventory_source,
+                    COALESCE(a.extra->>'update_source', '') AS update_source
                 FROM asset a
                 WHERE {where_sql}
                 ORDER BY a.glpi_id ASC
@@ -413,6 +545,8 @@ class AssetCacheStore:
                 "manufacturer": r[7] or "",
                 "model": r[8] or "",
                 "agent_version": r[9] or "",
+                "inventory_source": str(r[19] or "manual"),
+                "update_source": r[20] or "",
                 "cpu_cores": r[10],
                 "memory_mb": r[11],
                 "last_inventory_at": utc_iso(r[12]),
@@ -725,6 +859,7 @@ class AssetCacheStore:
         reports_dir: Path,
         query: str | None = None,
         os_family: str | None = None,
+        inventory_source: str | None = None,
         file_format: str = "xlsx",
         fields: list[str] | None = None,
     ) -> dict[str, Any]:
@@ -743,21 +878,31 @@ class AssetCacheStore:
             "owner": "Owner",
             "owner_group": "Owner group",
             "owner_email": "Owner email",
+            "inventory_source": "Inventory source",
+            "update_source": "Update source",
             "software_count": "Software count",
             "updated": "Updated",
         }
         requested = fields or [
-            "name", "hostname", "ip_address", "operating_system", "os_version", "owner", "owner_group", "location"
+            "name", "hostname", "ip_address", "operating_system", "os_version",
+            "inventory_source", "owner", "owner_group", "location",
         ]
         unknown = [f for f in requested if f not in field_columns]
         if unknown:
             raise ValueError(f"Unsupported report fields: {', '.join(unknown)}")
 
+        inv_src_expr = _inv_source_sql("a")
         clauses = ["NOT a.is_deleted"]
         params: list[Any] = []
         if os_family and os_family.strip():
             clauses.append("a.os_family = %s")
             params.append(os_family.strip().lower())
+        if inventory_source and inventory_source.strip():
+            src_val = inventory_source.strip().lower()
+            if src_val not in INVENTORY_SOURCES:
+                raise ValueError(f"Unsupported inventory_source: {inventory_source!r}. Must be one of {', '.join(INVENTORY_SOURCES)}")
+            clauses.append(f"{inv_src_expr} = %s")
+            params.append(src_val)
         if query and query.strip():
             q = f"%{query.strip()}%"
             clauses.append(
@@ -791,7 +936,9 @@ class AssetCacheStore:
                     a.glpi_date_mod,
                     COALESCE(a.extra->>'owner', ''),
                     COALESCE(a.extra->>'owner_group', ''),
-                    COALESCE(a.extra->>'owner_email', '')
+                    COALESCE(a.extra->>'owner_email', ''),
+                    {inv_src_expr} AS inventory_source,
+                    COALESCE(a.extra->>'update_source', '') AS update_source
                 FROM asset a
                 WHERE {where_sql}
                 ORDER BY a.glpi_id ASC
@@ -820,6 +967,8 @@ class AssetCacheStore:
                 "Owner": r[12],
                 "Owner group": r[13],
                 "Owner email": r[14],
+                "Inventory source": str(r[15] or "manual"),
+                "Update source": r[16] or "",
             }
             projected.append({col: full.get(col, "") for col in columns})
 
@@ -834,7 +983,7 @@ class AssetCacheStore:
         file_bytes = file_path.stat().st_size if file_path.exists() else None
         job_id = self.record_report_job(
             report_type="asset_inventory_report",
-            params={"query": query, "os_family": os_family, "format": file_format, "fields": requested},
+            params={"query": query, "os_family": os_family, "inventory_source": inventory_source, "format": file_format, "fields": requested},
             status="done",
             file_path=str(file_path),
             file_bytes=file_bytes,

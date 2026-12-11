@@ -18,10 +18,12 @@ from .config import Settings
 from .glpi_client import (
     GlpiClient,
     GlpiError,
+    classify_inventory_source,
     detect_os_family,
     extract_network_rows,
     extract_software_rows,
     extract_storage_rows,
+    parse_glpi_bool,
     parse_glpi_datetime,
 )
 from .reports import cleanup_expired_reports
@@ -419,6 +421,7 @@ class GlpiSyncWorker:
                 continue
             asset_ids.append(cid)
             name = _clean_text(item.get("name")) or f"computer-{cid}"
+            has_agent = cid in agents_map
             ag = agents_map.get(cid) or {}
             agent_ver = ag.get("version") or _clean_text(item.get("agent_version"))
             inv_dt = parse_glpi_datetime(_clean_text(item.get("last_inventory_update")))
@@ -427,6 +430,19 @@ class GlpiSyncWorker:
                 last_inv = max(inv_dt, ag_dt)
             else:
                 last_inv = inv_dt or ag_dt
+
+            is_dynamic = parse_glpi_bool(item.get("is_dynamic"))
+            update_source = (
+                _clean_dropdown(item.get("update_source"))
+                or _clean_dropdown(item.get("autoupdatesystems_id"))
+            )
+            inv_source = classify_inventory_source(
+                is_dynamic=is_dynamic,
+                update_source=update_source,
+                has_agent=has_agent,
+                agent_version=agent_ver,
+                has_last_inventory=last_inv is not None,
+            )
 
             date_mod = _clean_ts(item.get("date_mod") or item.get("date_creation"), fallback_ts)
             if max_mod is None or date_mod > max_mod:
@@ -471,6 +487,10 @@ class GlpiSyncWorker:
                 "owner": owner_val,
                 "owner_group": owner_group_val,
                 "owner_email": owner_email_val,
+                "inventory_source": inv_source,
+                "is_dynamic": is_dynamic,
+                "update_source": update_source or "",
+                "has_agent": has_agent,
             }
             asset_rows.append((
                 cid,

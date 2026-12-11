@@ -236,6 +236,8 @@ class AssetToolService:
             lambda: self.cache.glpi_agent_list(  # type: ignore[union-attr]
                 query=args.get("query"),
                 agent_version=args.get("agent_version"),
+                inventory_source=args.get("inventory_source"),
+                status=args.get("status"),
                 stale_days=int(args.get("stale_days", 30)),
                 limit=int(args.get("limit", 50)),
             ),
@@ -249,6 +251,7 @@ class AssetToolService:
             lambda: self.cache.asset_inventory_query(  # type: ignore[union-attr]
                 query=args.get("query"),
                 os_family=args.get("os_family"),
+                inventory_source=args.get("inventory_source"),
                 ip=args.get("ip"),
                 software=args.get("software"),
                 limit=int(args.get("limit", 50)),
@@ -347,6 +350,7 @@ class AssetToolService:
                 reports_dir=self.settings.reports_dir,
                 query=args.get("query"),
                 os_family=args.get("os_family"),
+                inventory_source=args.get("inventory_source"),
                 file_format=str(args.get("format", "xlsx")),
                 fields=args.get("fields"),
             ),
@@ -467,15 +471,17 @@ except Exception:
     )
 
 
-@mcp.tool(description="Return exact counts and distributions of GLPI computers, network devices, agents, and software from synced asset cache.")
+@mcp.tool(description="Return exact counts and distributions of GLPI computers (by OS family, inventory_source: local_agent/remote_inventory/manual/orphaned_inventory, and 30d health), network devices, agents, and software from synced asset cache.")
 def asset_summary(sample_limit: Annotated[int, Field(ge=1, le=300)] = 100) -> dict:
     return service.asset_summary({"sample_limit": sample_limit})
 
 
-@mcp.tool(description="List GLPI Agent computers with hostname, IP, OS, agent version, last inventory time, and health status. Use this tool alone for Agent version questions; agent_version=1.17 matches 1.17, 1.17-1, and GLPI-Agent_v1.17-1.")
+@mcp.tool(description="List GLPI computers with inventory health status (active/stale/manual/unknown), inventory_source (local_agent/remote_inventory/manual/orphaned_inventory), hostname, IP, OS, agent version, and last inventory time. Filter by status, inventory_source, or agent_version.")
 def glpi_agent_list(
     query: str | None = None,
     agent_version: str | None = None,
+    inventory_source: Literal["local_agent", "remote_inventory", "manual", "orphaned_inventory"] | None = None,
+    status: Literal["active", "stale", "manual", "unknown"] | None = None,
     stale_days: Annotated[int, Field(ge=1, le=3650)] = 30,
     max_items: Annotated[int, Field(ge=1, le=300)] = 300,
     limit: Annotated[int, Field(ge=1, le=300)] = 50,
@@ -485,6 +491,8 @@ def glpi_agent_list(
     return service.glpi_agent_list({
         "query": query,
         "agent_version": agent_version,
+        "inventory_source": inventory_source,
+        "status": status,
         "stale_days": stale_days,
         "max_items": max_items,
         "limit": limit,
@@ -493,10 +501,11 @@ def glpi_agent_list(
     })
 
 
-@mcp.tool(description="Query Windows/Linux/ESXi computers by text, IP, software, or OS family. Returns compact bounded chat data; use a report tool for complete exports.")
+@mcp.tool(description="Query Windows/Linux/ESXi computers by text, IP, software, OS family, or inventory_source (local_agent/remote_inventory/manual/orphaned_inventory). Returns compact bounded chat data; use a report tool for complete exports.")
 def asset_inventory_query(
     query: str | None = None,
     os_family: Literal["windows", "linux", "esxi", "unknown"] | None = None,
+    inventory_source: Literal["local_agent", "remote_inventory", "manual", "orphaned_inventory"] | None = None,
     ip: str | None = None,
     software: str | None = None,
     max_items: Annotated[int, Field(ge=1, le=300)] = 300,
@@ -505,6 +514,7 @@ def asset_inventory_query(
     return service.asset_inventory_query({
         "query": query,
         "os_family": os_family,
+        "inventory_source": inventory_source,
         "ip": ip,
         "software": software,
         "max_items": max_items,
@@ -557,21 +567,24 @@ def software_inventory_report(
     })
 
 
-@mcp.tool(description="Generate a computer inventory report in one call for requested fields such as name, operating_system, os_version, ip_address, mac_address, location, manufacturer, model, software_count.")
+@mcp.tool(description="Generate a computer inventory report in one call for requested fields such as name, operating_system, os_version, ip_address, mac_address, inventory_source, update_source, location, manufacturer, model, software_count.")
 def asset_inventory_report(
     query: str | None = None,
     os_family: Literal["windows", "linux", "esxi", "unknown"] | None = None,
+    inventory_source: Literal["local_agent", "remote_inventory", "manual", "orphaned_inventory"] | None = None,
     format: Literal["csv", "xlsx"] = "xlsx",
     max_items: Annotated[int, Field(ge=1, le=300)] = 300,
     fields: list[Literal[
         "name", "serial_number", "hostname", "operating_system", "os_version",
         "ip_address", "mac_address", "location", "manufacturer", "model",
-        "asset_tag", "owner", "owner_group", "owner_email", "software_count", "updated",
+        "asset_tag", "owner", "owner_group", "owner_email",
+        "inventory_source", "update_source", "software_count", "updated",
     ]] | None = None,
 ) -> dict:
     return service.asset_inventory_report({
         "query": query,
         "os_family": os_family,
+        "inventory_source": inventory_source,
         "format": format,
         "max_items": max_items,
         "fields": fields,

@@ -121,6 +121,97 @@ class V02ContractTests(unittest.TestCase):
         self.assertIsNone(_clean_dropdown(None))
         self.assertEqual("SITE-01", _clean_dropdown("SITE-01"))
 
+    def test_inventory_source_classification_plan_a(self) -> None:
+        from glpi_asset_mcp.glpi_client import classify_inventory_source, parse_glpi_bool
+
+        self.assertIs(parse_glpi_bool(1), True)
+        self.assertIs(parse_glpi_bool("1"), True)
+        self.assertIs(parse_glpi_bool(0), False)
+        self.assertIs(parse_glpi_bool("0"), False)
+        self.assertIsNone(parse_glpi_bool(None))
+        self.assertIsNone(parse_glpi_bool("NULL"))
+
+        # 1) Production local GLPI Agent (is_dynamic=1, GLPI Native Inventory, agent + version)
+        self.assertEqual(
+            "local_agent",
+            classify_inventory_source(
+                is_dynamic=True,
+                update_source="GLPI Native Inventory",
+                has_agent=True,
+                agent_version="1.21",
+                has_last_inventory=True,
+            ),
+        )
+        # 2) Production vCenter/ESXi remote inventory (is_dynamic=1, agent linked, version NULL)
+        self.assertEqual(
+            "remote_inventory",
+            classify_inventory_source(
+                is_dynamic=True,
+                update_source="GLPI Native Inventory",
+                has_agent=True,
+                agent_version=None,
+                has_last_inventory=True,
+            ),
+        )
+        # 3) Production Manual Maintenance (is_dynamic=0, no last_inv, no agent)
+        self.assertEqual(
+            "manual",
+            classify_inventory_source(
+                is_dynamic=False,
+                update_source="Manual Maintenance",
+                has_agent=False,
+                agent_version=None,
+                has_last_inventory=False,
+            ),
+        )
+        # 4) Production manual without update_source (is_dynamic=0, update_source=None)
+        self.assertEqual(
+            "manual",
+            classify_inventory_source(
+                is_dynamic=False,
+                update_source=None,
+                has_agent=False,
+                agent_version=None,
+                has_last_inventory=False,
+            ),
+        )
+        # 5) Production orphaned inventory (is_dynamic=1, has_last_inv=True, agent missing)
+        self.assertEqual(
+            "orphaned_inventory",
+            classify_inventory_source(
+                is_dynamic=True,
+                update_source="GLPI Native Inventory",
+                has_agent=False,
+                agent_version=None,
+                has_last_inventory=True,
+            ),
+        )
+        # 6) Demo fallback when is_dynamic & update_source are absent
+        self.assertEqual(
+            "local_agent",
+            classify_inventory_source(
+                is_dynamic=None, update_source=None, has_agent=True, agent_version="1.20", has_last_inventory=True
+            ),
+        )
+        self.assertEqual(
+            "remote_inventory",
+            classify_inventory_source(
+                is_dynamic=None, update_source=None, has_agent=True, agent_version=None, has_last_inventory=True
+            ),
+        )
+        self.assertEqual(
+            "manual",
+            classify_inventory_source(
+                is_dynamic=None, update_source=None, has_agent=False, agent_version=None, has_last_inventory=False
+            ),
+        )
+        self.assertEqual(
+            "orphaned_inventory",
+            classify_inventory_source(
+                is_dynamic=None, update_source=None, has_agent=False, agent_version=None, has_last_inventory=True
+            ),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
