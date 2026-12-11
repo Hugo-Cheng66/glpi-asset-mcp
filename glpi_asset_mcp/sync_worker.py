@@ -1337,6 +1337,52 @@ class GlpiSyncWorker:
             self._update_sync_state(conn, entity="software", status="ok", watermark=max_mod, rows_last_run=tot_sws, rows_total=db_sws, resume_offset=None)
         return 4, max_mod
 
+    def _fetch_netdevice_ports_map(self, client: GlpiClient) -> dict[int, tuple[int, str | None]]:
+        """Bulk-fetch NetworkPort counts and primary MAC for NetworkEquipment without PHP with_networkports OOM."""
+        result: dict[int, list[Any]] = {}  # nid -> [count, primary_mac]
+        offset = 0
+        batch_size = max(500, self.settings.sync_relational_batch_size)
+        sleep_s = self.settings.sync_relational_sleep
+        try:
+            while not self.stop_event.is_set():
+                page, total = self._call_with_backoff(
+                    client.list_itemtype_page,
+                    "NetworkPort",
+                    limit=batch_size,
+                    offset=offset,
+                    include_deleted=False,
+                    expand_dropdowns=False,
+                )
+                if not page:
+                    break
+                for row in page:
+                    itype = str(row.get("itemtype") or "").strip().lower()
+                    if itype != "networkequipment":
+                        continue
+                    nid = _clean_int(row.get("items_id"), min_val=1, max_val=2_000_000_000)
+                    if nid is None:
+                        continue
+                    entry = result.setdefault(nid, [0, None])
+                    entry[0] += 1
+                    if entry[1] is None:
+                        mac = _clean_mac(row.get("mac"))
+                        if mac:
+                            entry[1] = mac
+                offset += len(page)
+                if not _has_more_pages(len(page), offset, total, batch_size):
+                    break
+                if sleep_s > 0 and self._sleep(sleep_s):
+                    raise InterruptedError("Stop requested while loading NetworkPort summary")
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            _log("netdevice_ports_map_warn", error=str(exc))
+            return {}
+        out = {nid: (int(v[0]), v[1]) for nid, v in result.items()}
+        if out:
+            _log("netdevice_ports_loaded", devices=len(out), total_ports=sum(v[0] for v in out.values()))
+        return out
+
     def _sync_net_devices(
         self,
         conn: psycopg.Connection,
@@ -1345,23 +1391,35 @@ class GlpiSyncWorker:
         net_ips_map: dict[int, list[str]] | None = None,
     ) -> tuple[int, datetime | None]:
         self._update_sync_state(conn, entity="net_device", status="running", resume_offset=0, error=None)
+        net_ports_map = self._fetch_netdevice_ports_map(client)
         offset = 0
         batch_size = self.settings.sync_batch_size
         sleep_s = self.settings.sync_batch_sleep
         tot_rows = 0
         seen_ids: list[int] = []
         max_mod: datetime | None = None
+        expand_dd = True
 
         while not self.stop_event.is_set():
             METRIC_BATCH_OFFSET.labels(entity="net_device").set(offset)
-            page, total = self._call_with_backoff(
-                client.list_itemtype_page,
-                "NetworkEquipment",
-                limit=batch_size,
-                offset=offset,
-                include_deleted=False,
-                options={"with_networkports": "true"},
-            )
+            # Do NOT pass with_networkports=true on bulk NetworkEquipment pages:
+            # 200 switches x 50-500 SNMP ports overflows GLPI PHP memory_limit (HTTP 500).
+            # IPs come from /IPAddress fallback and port count/MAC from /NetworkPort.
+            try:
+                page, total = self._call_with_backoff(
+                    client.list_itemtype_page,
+                    "NetworkEquipment",
+                    limit=batch_size,
+                    offset=offset,
+                    include_deleted=False,
+                    expand_dropdowns=expand_dd,
+                )
+            except GlpiError as exc:
+                if expand_dd and exc.http_status and exc.http_status >= 500:
+                    _log("net_device_expand_fallback", offset=offset, detail=str(exc))
+                    expand_dd = False
+                    continue
+                raise
             if not page:
                 break
 
@@ -1382,14 +1440,18 @@ class GlpiSyncWorker:
                     if fb_ip not in all_ips:
                         all_ips.append(fb_ip)
                 primary_ip = all_ips[0] if all_ips else None
-                primary_mac = next((_clean_mac(n.get("mac")) for n in nets if _clean_mac(n.get("mac"))), None)
+                port_cnt_rel, primary_mac_rel = net_ports_map.get(nid, (0, None))
+                primary_mac = (
+                    next((_clean_mac(n.get("mac")) for n in nets if _clean_mac(n.get("mac"))), None)
+                    or primary_mac_rel
+                )
                 date_mod = _clean_ts(item.get("date_mod") or item.get("date_creation"), fallback_ts)
                 if max_mod is None or date_mod > max_mod:
                     max_mod = date_mod
                 extra = {
                     "entity": _clean_dropdown(item.get("entity") or item.get("entities_id")) or "",
                     "asset_tag": _clean_text(item.get("otherserial")) or "",
-                    "network_ports": len(nets),
+                    "network_ports": len(nets) if nets else port_cnt_rel,
                     "all_ips": all_ips[:10],
                     "owner": (
                         _clean_dropdown(item.get("owner"))

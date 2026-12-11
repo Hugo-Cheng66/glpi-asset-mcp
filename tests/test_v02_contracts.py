@@ -212,6 +212,97 @@ class V02ContractTests(unittest.TestCase):
             ),
         )
 
+    def test_net_device_sync_avoids_with_networkports_and_enriches_from_networkport(self) -> None:
+        from datetime import datetime, timezone
+        from glpi_asset_mcp.sync_worker import GlpiSyncWorker
+
+        calls: list[tuple[str, dict]] = []
+
+        class FakeClient:
+            def list_itemtype_page(self, itemtype, **kwargs):
+                calls.append((itemtype, kwargs))
+                if itemtype == "NetworkPort":
+                    return (
+                        [
+                            {"itemtype": "NetworkEquipment", "items_id": 10, "mac": "aa:bb:cc:dd:ee:01"},
+                            {"itemtype": "NetworkEquipment", "items_id": 10, "mac": "aa:bb:cc:dd:ee:02"},
+                            {"itemtype": "Computer", "items_id": 10, "mac": "ff:ff:ff:ff:ff:ff"},
+                        ],
+                        3,
+                    )
+                if itemtype == "NetworkEquipment":
+                    # Must never request with_networkports=true (causes GLPI PHP 500 on large switches)
+                    assert not (kwargs.get("options") or {}).get("with_networkports")
+                    return (
+                        [
+                            {
+                                "id": 10,
+                                "name": "core-sw-01",
+                                "serial": "SN123",
+                                "date_mod": "2026-12-11 08:00:00",
+                            }
+                        ],
+                        1,
+                    )
+                return ([], 0)
+
+        captured_rows: list[tuple] = []
+
+        class FakeCursor:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def execute(self, sql, params=None):
+                self._last_sql = sql
+            def executemany(self, sql, rows):
+                captured_rows.extend(rows)
+            def fetchone(self):
+                return (len(captured_rows),)
+
+        class FakeConn:
+            def cursor(self):
+                return FakeCursor()
+            def commit(self):
+                pass
+            def rollback(self):
+                pass
+
+        worker = GlpiSyncWorker.__new__(GlpiSyncWorker)
+        import threading
+        from pathlib import Path
+        from glpi_asset_mcp.config import Settings
+        worker.settings = Settings(
+            glpi_base_url="http://glpi/apirest.php",
+            glpi_app_token=None,
+            glpi_user_token="t",
+            glpi_username=None,
+            glpi_password=None,
+            reports_dir=Path("."),
+            request_timeout_seconds=10,
+            sync_batch_size=200,
+            sync_batch_sleep=0,
+        )
+        worker.stop_event = threading.Event()
+        worker._update_sync_state = lambda *a, **kw: None
+        worker._call_with_backoff = lambda fn, *a, **kw: fn(*a, **kw)
+
+        ok_cnt, _ = worker._sync_net_devices(
+            FakeConn(),
+            FakeClient(),
+            datetime(2026, 12, 11, 8, 0, tzinfo=timezone.utc),
+            net_ips_map={10: ["10.0.0.1"]},
+        )
+        self.assertEqual(ok_cnt, 1)
+        self.assertEqual(len(captured_rows), 1)
+        row = captured_rows[0]
+        self.assertEqual(row[0], 10)
+        self.assertEqual(row[1], "core-sw-01")
+        self.assertEqual(row[2], "10.0.0.1")
+        self.assertEqual(row[3], "aa:bb:cc:dd:ee:01")
+        extra = json.loads(row[13])
+        self.assertEqual(extra["network_ports"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
